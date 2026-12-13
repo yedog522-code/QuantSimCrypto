@@ -281,6 +281,10 @@ html, body { height: 100%; }
 .clock-preset:disabled, .clock-row .mini-btn:disabled,
 .clock-row input:disabled { opacity: .45; cursor: not-allowed; }
 
+/* 只读时钟（内置模拟行情）：收起按钮，只留时间状态，省侧栏高度 */
+.field-group.readonly .clock-presets,
+.field-group.readonly .clock-row { display: none; }
+
 /* -------- 底部按钮 -------- */
 .sidebar-footer {
   position: sticky; bottom: 0;

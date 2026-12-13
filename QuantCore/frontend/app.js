@@ -1347,6 +1347,12 @@
     pill.textContent = accelerated ? ('时间 ' + (clock.speed_label || '')) : '实时';
     pill.classList.toggle('warn', accelerated);
 
+    // 内置模拟行情的时钟是固定的，没有可调项：顶栏胶囊已经显示了倍速，
+    // 侧栏就不再占一块地方（否则会顶出一个只有标题的空面板）。
+    // 接币交所时即使没配管理员，也要显示面板 —— 好让用户看到「需要管理员账号」。
+    const readonly = clock.admin === false && (clock.presets || []).length === 0;
+    group.classList.toggle('hidden', readonly && clock.source === 'mock');
+
     $('clockSpeed').textContent = clock.speed_label || '实时';
     if (clock.virtual_time) {
       $('clockMeta').textContent =
@@ -1371,6 +1377,8 @@
       });
 
       const editable = clock.admin !== false && presets.length > 0;
+      // 只读时钟（比如内置模拟行情）没必要占着两行按钮，收起来只显示状态
+      group.classList.toggle('readonly', !editable);
       ['btnClockApply', 'btnClockStep', 'btnClockReset'].forEach((id) => {
         $(id).disabled = !editable;
       });
