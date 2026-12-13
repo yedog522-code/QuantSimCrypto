@@ -1,0 +1,72 @@
+{
+  "_说明": "自定义策略示例。首次运行且 data/custom_strategies.json 不存在时，系统会把这份复制过去，方便你打开就能看到两个可以回测的规则策略。删掉不影响使用。",
+  "items": [
+    {
+      "key": "custom_example_boll",
+      "name": "布林带超跌反弹",
+      "tagline": "跌破布林下轨且 RSI 偏弱时买入，回到中轨附近卖出",
+      "description": "价格跌破布林带下轨，说明短期跌得比正常波动更狠；再叠加 RSI 低于 40 确认情绪偏冷，买入等回归。价格回到布林上轨附近就卖出兑现。适合震荡行情，单边下跌里会被止损保护。",
+      "entry": {
+        "logic": "and",
+        "rules": [
+          {
+            "left": {"kind": "indicator", "name": "price", "params": {}},
+            "op": "<",
+            "right": {"kind": "indicator", "name": "bb_lower", "params": {"period": 20, "mult": 2}}
+          },
+          {
+            "left": {"kind": "indicator", "name": "rsi", "params": {"period": 14}},
+            "op": "<",
+            "right": {"kind": "value", "value": 40}
+          }
+        ]
+      },
+      "exit": {
+        "logic": "or",
+        "rules": [
+          {
+            "left": {"kind": "indicator", "name": "price", "params": {}},
+            "op": ">",
+            "right": {"kind": "indicator", "name": "bb_upper", "params": {"period": 20, "mult": 2}}
+          },
+          {
+            "left": {"kind": "indicator", "name": "rsi", "params": {"period": 14}},
+            "op": ">",
+            "right": {"kind": "value", "value": 68}
+          }
+        ]
+      }
+    },
+    {
+      "key": "custom_example_macd",
+      "name": "MACD 金叉顺势",
+      "tagline": "MACD 柱由负转正且价格在长期均线上方时买入",
+      "description": "MACD 柱由负转正说明动能转多，再用 120 均线过滤掉下跌趋势里的假信号。柱体由正转负就离场。比双均线更灵敏，但震荡行情里交易会更频繁，手续费占比更高。",
+      "entry": {
+        "logic": "and",
+        "rules": [
+          {
+            "left": {"kind": "indicator", "name": "macd_hist", "params": {"fast": 12, "slow": 26, "signal": 9}},
+            "op": "cross_up",
+            "right": {"kind": "value", "value": 0}
+          },
+          {
+            "left": {"kind": "indicator", "name": "price", "params": {}},
+            "op": ">",
+            "right": {"kind": "indicator", "name": "ma", "params": {"period": 120}}
+          }
+        ]
+      },
+      "exit": {
+        "logic": "or",
+        "rules": [
+          {
+            "left": {"kind": "indicator", "name": "macd_hist", "params": {"fast": 12, "slow": 26, "signal": 9}},
+            "op": "cross_down",
+            "right": {"kind": "value", "value": 0}
+          }
+        ]
+      }
+    }
+  ]
+}
