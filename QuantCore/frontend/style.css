@@ -53,6 +53,11 @@ html, body { height: 100%; }
 .brand-text p { font-size: var(--fs-xs); color: var(--text-faint); }
 
 .field-group { padding: var(--s3) 0; border-bottom: 1px solid var(--border-soft); }
+.field-group.flash {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+  transition: background var(--dur-slow) var(--ease);
+}
 .field-group:last-of-type { border-bottom: none; }
 
 .field-label {
@@ -99,7 +104,7 @@ html, body { height: 100%; }
 .strategy-list { display: flex; flex-direction: column; gap: var(--s1); }
 .strategy-item {
   position: relative;
-  padding: 10px var(--s3);
+  padding: 8px var(--s3);
   border: 1px solid var(--border);
   border-radius: var(--r-md);
   background: transparent;
@@ -170,7 +175,12 @@ html, body { height: 100%; }
   transition: box-shadow var(--dur-fast) var(--ease);
 }
 .param-row input[type=range]:hover::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--accent-soft); }
-.param-help { font-size: 11px; color: var(--text-faint); line-height: 1.6; }
+.param-help {
+  font-size: 11px; color: var(--text-faint); line-height: 1.6;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.field-hint.link { cursor: pointer; color: var(--accent-text); }
+.field-hint.link:hover { text-decoration: underline; }
 
 /* -------- 币种池 -------- */
 .universe-tools { display: flex; gap: var(--s1); margin-bottom: var(--s2); }

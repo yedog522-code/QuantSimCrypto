@@ -126,14 +126,23 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
-def load() -> dict:
-    """读取配置；文件不存在或损坏时回退到默认配置并写回。"""
+def load(path: str | None = None) -> dict:
+    """读取配置；文件不存在或损坏时回退到默认配置并写回。
+
+    path 为空时读项目根目录的 config.json。想同时维护「离线模拟」和
+    「接币交所」两套配置，可以用 --config 指定另一份文件。
+    """
     os.makedirs(DATA_DIR, exist_ok=True)
-    if not os.path.exists(CONFIG_PATH):
+    target = path or CONFIG_PATH
+    if not os.path.exists(target):
+        if path:
+            # 指定的配置文件不存在：不擅自往默认位置写文件，直接用默认值跑
+            print(f"[config] 找不到 {path}，使用默认配置")
+            return copy.deepcopy(DEFAULT_CONFIG)
         save(copy.deepcopy(DEFAULT_CONFIG))
         return copy.deepcopy(DEFAULT_CONFIG)
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+        with open(target, "r", encoding="utf-8") as fh:
             raw = json.load(fh)
         if not isinstance(raw, dict):
             raise ValueError("config.json 根节点必须是对象")

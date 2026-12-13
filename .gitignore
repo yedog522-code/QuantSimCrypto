@@ -12,6 +12,7 @@ SimMarket/data/*.db
 SimMarket/data/*.db-shm
 SimMarket/data/*.db-wal
 SimMarket/data/.secret
+SimMarket/data/admin_password.txt
 
 # ---- 编辑器 / 系统 ----
 .vscode/
@@ -27,4 +28,5 @@ desktop.ini
 
 # 本地配置（首次运行自动生成，每个人不一样）
 QuantCore/config.json
+QuantCore/config.*.local.json
 SimMarket/config.json

@@ -25,6 +25,8 @@ def main() -> int:
     parser.add_argument("--host", default=None, help="监听地址，默认 127.0.0.1")
     parser.add_argument("--no-open", action="store_true", help="启动后不自动打开浏览器")
     parser.add_argument("--check", action="store_true", help="只做自检，不启动服务")
+    parser.add_argument("--config", default=None,
+                        help="指定配置文件，默认读根目录 config.json")
     args = parser.parse_args()
 
     if sys.version_info < (3, 9):
@@ -33,7 +35,7 @@ def main() -> int:
 
     from quantcore import config
 
-    cfg = config.load()
+    cfg = config.load(args.config)
     if args.port:
         cfg["port"] = args.port
     if args.host:

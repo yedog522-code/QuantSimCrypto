@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import time
 from urllib.parse import quote
 
 from ..core.models import Bar, Quote
@@ -33,8 +34,22 @@ class SimMarketSource(DataSource):
         conf = conf or {}
         self.conf = conf
         self.client = ExchangeClient(conf)
+        # 时间加速要管理员权限，而行情/下单只需要普通账号。
+        # 所以这里单独准备一个管理员客户端：没配就退回普通账号，
+        # 界面上会显示「需要管理员账号」，行情和下单完全不受影响。
+        admin_user = str(conf.get("admin_username") or "").strip()
+        admin_pass = str(conf.get("admin_password") or "").strip()
+        self.has_admin = bool(admin_user and admin_pass)
+        self.admin_client = None
+        if self.has_admin:
+            admin_conf = dict(conf)
+            admin_conf["username"] = admin_user
+            admin_conf["password"] = admin_pass
+            admin_conf["auto_register"] = False
+            self.admin_client = ExchangeClient(admin_conf)
         self._symbols: list[dict] = []
         self._clock_cache: dict = {}
+        self._clock_at = 0.0
         self.version = ""
 
     # ------------------------------------------------------------ 连接
@@ -112,22 +127,30 @@ class SimMarketSource(DataSource):
 
     # ------------------------------------------------------------ 交易所时间
     def clock(self, force: bool = False) -> dict:
-        if self._clock_cache and not force:
+        # 交易所时间必须短缓存：加速档位一开，虚拟时间每 2 秒就跳一大截，
+        # 缓存太久界面会显示「时间不动了」，让人以为加速没生效。
+        now = time.time()
+        if not force and self._clock_cache and now - self._clock_at < 1.2:
             return self._clock_cache
-        try:
-            info = self.client.get("/api/market/clock")
-        except HttpError:
-            raise
+        # 有管理员账号就用管理员的身份读，这样返回的 admin 标记才是 true，
+        # 界面上的加速按钮才会亮起来。
+        client = self.admin_client or self.client
+        info = client.get("/api/market/clock")
         info.setdefault("available", True)
         info.setdefault("presets", DEFAULT_PRESETS)
         info.setdefault("limits", DEFAULT_LIMITS)
         self._clock_cache = info
+        self._clock_at = now
         return info
 
     def _clock_action(self, action: str, **kwargs) -> dict:
+        if not self.admin_client:
+            raise HttpError(403, "need_admin",
+                            "时间加速需要管理员账号：请在 config.json 的 "
+                            "data.simmarket 里填写 admin_username / admin_password")
         payload = {"action": action}
         payload.update(kwargs)
-        resp = self.client.post("/api/market/clock", payload)
+        resp = self.admin_client.post("/api/market/clock", payload)
         self._clock_cache = {}
         return resp
 

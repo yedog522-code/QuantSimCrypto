@@ -33,6 +33,10 @@ class ExchangeClient:
     def _request(self, method: str, path: str, payload: dict | None = None,
                  auth: bool = True) -> dict:
         url = f"{self.base_url}{path}"
+        # 需要身份但还没登录时先登录一次。公开接口（如行情）也会带上 token，
+        # 交易所据此判断「这是管理员在看」还是「游客在看」。
+        if auth and not self._token:
+            self.login()
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             token = self._token if auth else ""

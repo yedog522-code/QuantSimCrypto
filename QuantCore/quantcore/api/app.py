@@ -347,6 +347,10 @@ class App:
         empty = Portfolio(capital).snapshot()
         clock = self._safe_clock()
         risk = RiskManager(self.cfg.get("risk", {}) or {})
+        broker_type = (self.cfg.get("broker", {}) or {}).get("type", "paper")
+        broker_info = ({"name": "simmarket", "label": "SimMarket 币交所", "external": True}
+                       if broker_type == "simmarket"
+                       else {"name": "paper", "label": "本地订单簿撮合", "external": False})
         return {
             "running": False,
             "paused": False,
@@ -367,8 +371,7 @@ class App:
                                            cfg_mod.bars_per_year(self.cfg)),
             "data_source": ({"name": self.source.name, "label": self.source.label}
                             if self.source else {}),
-            "broker": {"name": self.cfg.get("broker", {}).get("type", "paper"),
-                       "label": "本地订单簿撮合", "external": False},
+            "broker": broker_info,
             "started_at": 0,
             "last_tick": 0,
             "tick_count": 0,

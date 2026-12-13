@@ -239,9 +239,12 @@
 
   function renderStrategyDesc(item) {
     const box = $('strategyDesc');
-    if (!item || !item.description) { box.classList.remove('show'); return; }
+    if (!item || !item.description) {
+      box.classList.remove('show');
+      return;
+    }
+    // 默认收起：侧栏还要塞下参数、币种池和市场时间，全展开会挤到看不见
     box.textContent = item.description;
-    box.classList.add('show');
   }
 
   function renderParams() {
@@ -1708,6 +1711,19 @@
   function bindEvents() {
     document.querySelectorAll('.mode-item').forEach((el) => {
       el.addEventListener('click', () => setMode(el.dataset.mode));
+    });
+
+    // 点顶栏的时间胶囊，直接跳到左侧「市场时间」面板，省得在长侧栏里找
+    $('pillClock').addEventListener('click', () => {
+      const group = $('clockGroup');
+      if (group.classList.contains('hidden')) return;
+      group.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      group.classList.add('flash');
+      setTimeout(() => group.classList.remove('flash'), 1400);
+    });
+
+    $('btnStrategyDesc').addEventListener('click', () => {
+      $('strategyDesc').classList.toggle('show');
     });
 
     $('btnStart').addEventListener('click', handleStart);

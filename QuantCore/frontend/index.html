@@ -52,7 +52,10 @@
     <section class="field-group">
       <label class="field-label">
         交易策略
-        <span class="field-hint" id="strategyHint">内置</span>
+        <span>
+          <span class="field-hint" id="strategyHint">内置</span>
+          <span class="field-hint link" id="btnStrategyDesc" title="展开/收起策略说明">说明</span>
+        </span>
       </label>
       <div class="strategy-list" id="strategyList"></div>
       <div class="strategy-tools">
@@ -66,20 +69,6 @@
     <section class="field-group">
       <label class="field-label">策略参数</label>
       <div class="param-list" id="paramList"></div>
-    </section>
-
-    <!-- 币种池 -->
-    <section class="field-group" id="universeGroup">
-      <label class="field-label">
-        币种池
-        <span class="field-hint" id="universeHint">已选 0 个</span>
-      </label>
-      <div class="universe-tools">
-        <input type="text" id="universeSearch" placeholder="搜索币种或名称" autocomplete="off">
-        <button class="mini-btn" id="btnSelectAll">全选</button>
-        <button class="mini-btn" id="btnClearAll">清空</button>
-      </div>
-      <div class="universe-list" id="universeList"></div>
     </section>
 
     <!-- 时间加速（行情源支持时显示） -->
@@ -102,6 +91,20 @@
       <div class="param-help" id="clockHint">
         行情每跳一次，市场时间就往前走这么多分钟。0 = 实时。
       </div>
+    </section>
+
+    <!-- 币种池 -->
+    <section class="field-group" id="universeGroup">
+      <label class="field-label">
+        币种池
+        <span class="field-hint" id="universeHint">已选 0 个</span>
+      </label>
+      <div class="universe-tools">
+        <input type="text" id="universeSearch" placeholder="搜索币种或名称" autocomplete="off">
+        <button class="mini-btn" id="btnSelectAll">全选</button>
+        <button class="mini-btn" id="btnClearAll">清空</button>
+      </div>
+      <div class="universe-list" id="universeList"></div>
     </section>
 
     <!-- 资金 -->
