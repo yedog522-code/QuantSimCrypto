@@ -1,0 +1,175 @@
+"""管理服务：建管理员、看全局统计、调时间、调资金。
+
+这些接口只有 role=admin 能用。模拟盘也要有权限概念，
+否则任何登录用户都能把时间拧到 1000 倍、把余额改成 1 个亿，
+「交易验证」就失去意义了。
+"""
+from __future__ import annotations
+
+import os
+import secrets
+
+from .. import config, db, security
+from ..clock import ExchangeClock
+from ..errors import ApiError
+
+PASSWORD_FILE = os.path.join(config.DATA_DIR, "admin_password.txt")
+
+
+def _admin_password() -> str:
+    """管理员密码：配置里有就用配置，没有就随机生成并落盘。
+
+    为什么不写死一个默认密码：仓库是公开的，固定密码等于门不上锁。
+    首次启动打印一次，之后从 data/admin_password.txt 里能查到。
+    """
+    if config.ADMIN_PASSWORD:
+        return config.ADMIN_PASSWORD
+    if os.path.exists(PASSWORD_FILE):
+        with open(PASSWORD_FILE, "r", encoding="utf-8") as fh:
+            saved = fh.read().strip()
+        if saved:
+            return saved
+    password = secrets.token_urlsafe(9)
+    os.makedirs(config.DATA_DIR, exist_ok=True)
+    with open(PASSWORD_FILE, "w", encoding="utf-8") as fh:
+        fh.write(password)
+    return password
+
+
+def ensure_admin() -> None:
+    """首次启动创建管理员账号。已存在就跳过。"""
+    row = db.query_one("SELECT * FROM users WHERE username = ?",
+                       (config.ADMIN_USERNAME,))
+    if row:
+        if row["role"] != "admin":
+            db.execute("UPDATE users SET role = 'admin' WHERE id = ?", (row["id"],))
+        return
+
+    password = _admin_password()
+    pwd_hash, salt = security.hash_password(password)
+    ts = db.now_str()
+    with db.LOCK:
+        with db.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO users(username, display_name, password_hash, salt, role,"
+                " status, created_at, last_login_at) VALUES(?,?,?,?,'admin','active',?,?)",
+                (config.ADMIN_USERNAME, "管理员", pwd_hash, salt, ts, ts))
+            uid = cur.lastrowid
+            conn.execute(
+                "INSERT INTO accounts(user_id, cash, frozen_cash, initial_capital,"
+                " realized_pnl, total_fee, updated_at) VALUES(?,?,0,?,0,0,?)",
+                (uid, config.INITIAL_CAPITAL, config.INITIAL_CAPITAL, ts))
+    print(f"[SimMarket] 已创建管理员账号：{config.ADMIN_USERNAME} / {password}")
+    print(f"           密码同时保存在 {PASSWORD_FILE}")
+
+
+def stats() -> dict:
+    users = db.scalar("SELECT COUNT(*) FROM users", default=0)
+    orders = db.scalar("SELECT COUNT(*) FROM orders", default=0)
+    trades = db.scalar("SELECT COUNT(*) FROM trades", default=0)
+    turnover = db.scalar("SELECT COALESCE(SUM(amount),0) FROM trades", default=0.0)
+    fee = db.scalar("SELECT COALESCE(SUM(fee),0) FROM trades", default=0.0)
+    open_orders = db.scalar(
+        "SELECT COUNT(*) FROM orders WHERE status IN ('pending','partial')", default=0)
+    return {
+        "users": users,
+        "orders": orders,
+        "open_orders": open_orders,
+        "trades": trades,
+        "turnover": round(float(turnover), 2),
+        "fee": round(float(fee), 4),
+    }
+
+
+def list_users() -> list[dict]:
+    rows = db.query_all(
+        "SELECT u.id, u.username, u.display_name, u.role, u.status, u.created_at,"
+        " a.cash, a.frozen_cash, a.initial_capital, a.total_fee"
+        " FROM users u LEFT JOIN accounts a ON a.user_id = u.id ORDER BY u.id ASC")
+    return [{
+        "id": r["id"],
+        "username": r["username"],
+        "display_name": r["display_name"],
+        "role": r["role"],
+        "status": r["status"],
+        "created_at": r["created_at"],
+        "cash": round(r["cash"] or 0, 2),
+        "frozen_cash": round(r["frozen_cash"] or 0, 2),
+        "initial_capital": round(r["initial_capital"] or 0, 2),
+        "total_fee": round(r["total_fee"] or 0, 4),
+    } for r in rows]
+
+
+def adjust_cash(actor: dict, user_id: int, amount: float, remark: str = "") -> dict:
+    """给账户加减资金。用于演示「爆仓后重新充值」这类场景。"""
+    row = db.query_one("SELECT * FROM accounts WHERE user_id = ?", (user_id,))
+    if not row:
+        raise ApiError("账户不存在", 404, "no_account")
+    amount = float(amount)
+    if abs(amount) < 1e-9:
+        raise ApiError("调整金额不能为 0", 400, "bad_amount")
+
+    with db.LOCK:
+        with db.tx() as conn:
+            new_cash = row["cash"] + amount
+            if new_cash < 0:
+                raise ApiError("调整后可用资金为负，已拒绝", 400, "negative_cash")
+            conn.execute("UPDATE accounts SET cash = ?, updated_at = ? WHERE user_id = ?",
+                         (round(new_cash, 8), db.now_str(), user_id))
+            conn.execute(
+                "INSERT INTO cash_flows(user_id, type, amount, balance, remark, created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (user_id, "adjust", amount, round(new_cash, 8),
+                 remark or f"管理员 {actor['username']} 调整", db.now_str()))
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id, actor_name, action, detail, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (actor["id"], actor["username"], "adjust_cash",
+                 f"user={user_id} amount={amount} remark={remark}", db.now_str()))
+
+    return {"ok": True, "cash": round(new_cash, 2)}
+
+
+def reset_user(actor: dict, user_id: int) -> dict:
+    """把账户重置成开户状态：清持仓、清挂单、资金归位。"""
+    with db.LOCK:
+        with db.tx() as conn:
+            account = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
+                                   (user_id,)).fetchone()
+            if not account:
+                raise ApiError("账户不存在", 404, "no_account")
+            conn.execute(
+                "UPDATE orders SET status='cancelled', reject_reason='管理员重置账户',"
+                " updated_at=? WHERE user_id=? AND status IN ('pending','partial')",
+                (db.now_str(), user_id))
+            conn.execute("DELETE FROM positions WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "UPDATE accounts SET cash=?, frozen_cash=0, realized_pnl=0, total_fee=0,"
+                " updated_at=? WHERE user_id=?",
+                (account["initial_capital"], db.now_str(), user_id))
+            conn.execute(
+                "INSERT INTO audit_logs(actor_id, actor_name, action, detail, created_at)"
+                " VALUES(?,?,?,?,?)",
+                (actor["id"], actor["username"], "reset_user", f"user={user_id}",
+                 db.now_str()))
+    return {"ok": True}
+
+
+def time_control(clock: ExchangeClock, payload: dict) -> dict:
+    action = str(payload.get("action") or "").strip()
+    try:
+        if action == "set_speed":
+            return clock.set_speed(payload.get("minutes", 0))
+        if action == "step":
+            return clock.step(payload.get("minutes", 60))
+        if action == "jump":
+            return clock.jump(str(payload.get("at") or ""))
+        if action == "reset":
+            return clock.reset()
+        if action == "fast_forward":
+            count = int(float(payload.get("count") or 24))
+            return clock.step(count * 60)
+    except ValueError as exc:
+        raise ApiError(str(exc), 400, "bad_param") from None
+    raise ApiError("action 只能是 set_speed / step / jump / reset / fast_forward",
+                   400, "bad_action")

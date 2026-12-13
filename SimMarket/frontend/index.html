@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SimMarket · 模拟币交所</title>
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark">S</div>
+    <div class="brand-text">
+      <h1>SimMarket</h1>
+      <p>模拟币交所 · 24/7</p>
+    </div>
+  </div>
+
+  <div class="symbol-head" id="symbolHead">
+    <div class="symbol-title">
+      <strong id="headSymbol">BTC/USDT</strong>
+      <span id="headName">比特币</span>
+    </div>
+    <div class="symbol-price">
+      <b id="headLast">—</b>
+      <span id="headChange">—</span>
+    </div>
+    <div class="symbol-stats" id="headStats">—</div>
+  </div>
+
+  <div class="top-right">
+    <div class="clock-pill" id="clockPill">
+      <span class="clock-dot"></span>
+      <span id="clockText">实时</span>
+      <span class="clock-time" id="clockTime">—</span>
+    </div>
+    <div class="user-box">
+      <span id="userName">未登录</span>
+      <button class="mini-btn hidden" id="btnAdmin" title="管理面板">管理</button>
+      <button class="mini-btn" id="btnSwitchUser">切换</button>
+    </div>
+  </div>
+</header>
+
+<main class="layout">
+
+  <!-- ======================= 左侧：市场列表 ======================= -->
+  <aside class="panel market-panel">
+    <div class="panel-head">
+      <h2>市场</h2>
+      <span class="hint" id="marketHint">—</span>
+    </div>
+    <div class="market-search">
+      <input type="text" id="marketSearch" placeholder="搜索币种" autocomplete="off">
+    </div>
+    <div class="market-list" id="marketList"></div>
+
+    <div class="account-mini">
+      <div class="panel-head"><h2>账户</h2></div>
+      <div class="acc-row"><span>总资产</span><b id="accTotal">—</b></div>
+      <div class="acc-row"><span>可用 USDT</span><b id="accCash">—</b></div>
+      <div class="acc-row"><span>冻结</span><b id="accFrozen">—</b></div>
+      <div class="acc-row"><span>持仓市值</span><b id="accMv">—</b></div>
+      <div class="acc-row"><span>累计盈亏</span><b id="accPnl">—</b></div>
+      <div class="acc-row sub"><span>手续费</span><b id="accFee">—</b></div>
+    </div>
+  </aside>
+
+  <!-- ======================= 中间：图表 + 表格 ======================= -->
+  <section class="center">
+    <div class="panel chart-panel">
+      <div class="panel-head">
+        <h2>K 线 · <span id="chartSymbol">BTC/USDT</span></h2>
+        <div class="legend" id="chartLegend"></div>
+      </div>
+      <canvas id="klineChart" height="300"></canvas>
+      <div class="chart-empty" id="chartEmpty">正在加载行情…</div>
+    </div>
+
+    <div class="panel table-panel">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-tab="positions">当前持仓</button>
+        <button class="tab" data-tab="orders">我的委托</button>
+        <button class="tab" data-tab="trades">成交记录</button>
+        <button class="tab hidden" data-tab="admin" id="tabAdmin">管理</button>
+      </div>
+      <div class="tab-body">
+        <div class="tab-pane active" id="pane-positions"></div>
+        <div class="tab-pane" id="pane-orders"></div>
+        <div class="tab-pane" id="pane-trades"></div>
+        <div class="tab-pane" id="pane-admin"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= 右侧：盘口 + 下单 ======================= -->
+  <aside class="panel trade-panel">
+    <div class="panel-head">
+      <h2>盘口</h2>
+      <span class="hint" id="spreadHint">—</span>
+    </div>
+    <div class="book">
+      <div class="book-cols"><span>价格(USDT)</span><span>数量</span></div>
+      <div class="book-list" id="bookAsks"></div>
+      <div class="book-mid">
+        <b id="bookLast">—</b>
+        <span id="bookChange">—</span>
+      </div>
+      <div class="book-list" id="bookBids"></div>
+    </div>
+
+    <form class="order-form" id="orderForm" autocomplete="off">
+      <div class="side-switch" id="sideSwitch">
+        <button type="button" class="active-buy" data-side="buy">买入</button>
+        <button type="button" data-side="sell">卖出</button>
+      </div>
+      <div class="field">
+        <label>委托类型</label>
+        <select id="orderType">
+          <option value="limit">限价单</option>
+          <option value="market">市价单</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>价格（USDT）</label>
+        <input type="number" id="orderPrice" step="any" placeholder="限价">
+      </div>
+      <div class="field">
+        <label>数量</label>
+        <input type="number" id="orderQty" step="any" placeholder="0.01">
+      </div>
+      <div class="quick-row">
+        <button type="button" class="quick" data-pct="0.25">25%</button>
+        <button type="button" class="quick" data-pct="0.5">50%</button>
+        <button type="button" class="quick" data-pct="0.75">75%</button>
+        <button type="button" class="quick" data-pct="1">100%</button>
+      </div>
+      <div class="amount-line">
+        <span>金额约</span><b id="orderAmount">—</b><span>USDT</span>
+      </div>
+      <button type="submit" class="submit" id="orderSubmit">买入 BTC</button>
+      <div class="form-note" id="formNote">
+        手续费：吃单 0.08% · 挂单 0.04%，单笔最小 10 USDT
+      </div>
+    </form>
+  </aside>
+</main>
+
+<!-- ======================= 登录弹窗 ======================= -->
+<div class="modal-mask hidden" id="loginModal">
+  <div class="modal-card login-card">
+    <div class="modal-head">
+      <h2>登录 SimMarket</h2>
+      <span class="hint">本地模拟盘，不涉及真实资金</span>
+    </div>
+    <div class="modal-body">
+      <div class="field">
+        <label>用户名</label>
+        <input type="text" id="loginUser" value="demo" maxlength="20">
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input type="password" id="loginPass" value="demo123456" maxlength="64">
+      </div>
+      <div class="login-error hidden" id="loginError"></div>
+      <div class="param-help">
+        第一次用？直接点「注册并登录」，会送你 100,000 USDT 模拟资金。
+      </div>
+    </div>
+    <div class="modal-foot">
+      <span class="hint" id="loginHint"></span>
+      <div class="right">
+        <button class="mini-btn" id="btnRegister">注册并登录</button>
+        <button class="btn-primary" id="btnLogin" style="width:auto;padding:7px 20px">登录</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
