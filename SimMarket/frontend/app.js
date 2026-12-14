@@ -29,6 +29,9 @@
 
   const $ = (id) => document.getElementById(id);
 
+  // 调试台的本地状态：只放这一页的操作记录与最近一次后端快照
+  const DBG = { data: null, snaps: [], log: [], bound: false };
+
   // ============================================================ 工具
   function esc(text) {
     return String(text == null ? '' : text)
@@ -180,6 +183,7 @@
     const isAdmin = S.user.role === 'admin';
     $('btnAdmin').classList.toggle('hidden', !isAdmin);
     $('tabAdmin').classList.toggle('hidden', !isAdmin);
+    $('tabDebug').classList.toggle('hidden', !isAdmin);
   }
 
   async function boot() {
@@ -225,6 +229,7 @@
       renderTrades();
       renderClock();
       if (S.user && S.user.role === 'admin' && S.tab === 'admin') loadAdmin(true);
+      if (S.user && S.user.role === 'admin' && S.tab === 'debug') loadDebug(true);
       if (full) $('chartEmpty').classList.add('hidden');
     } catch (err) {
       if (err.message !== '登录已过期') console.warn(err);
@@ -791,6 +796,282 @@
     }
   }
 
+  // ============================================================ 调试台
+  function dbgStamp() {
+    const now = new Date();
+    return [now.getHours(), now.getMinutes(), now.getSeconds()]
+      .map((n) => String(n).padStart(2, '0')).join(':');
+  }
+
+  function dbgLog(text) {
+    DBG.log.unshift({ t: dbgStamp(), text });
+    if (DBG.log.length > 60) DBG.log.pop();
+    renderDbgLog();
+  }
+
+  function renderDbgLog() {
+    const box = $('dbgLog');
+    if (!box) return;
+    if (!DBG.log.length) {
+      box.innerHTML = '<div class="empty">还没有调试操作</div>';
+      return;
+    }
+    box.innerHTML = DBG.log.map((l) => `
+      <div class="log-item">
+        <span class="t">${l.t}</span><span class="d">${esc(l.text)}</span>
+      </div>`).join('');
+  }
+
+  async function loadDebug(silent) {
+    try {
+      const [status, snaps] = await Promise.all([
+        api('/api/admin/debug'),
+        api('/api/admin/debug/snapshots?limit=30'),
+      ]);
+      DBG.data = status;
+      DBG.snaps = snaps.items || [];
+      renderDebug();
+    } catch (err) {
+      if (!silent) toast(err.message, 'error');
+    }
+  }
+
+  function applyDebugStatus(res) {
+    if (res && res.status) {
+      DBG.data = res.status;
+      renderDebug();
+    }
+  }
+
+  function renderDebug() {
+    const d = DBG.data;
+    if (!d) return;
+    const c = d.clock || {};
+    const e = d.engine || {};
+    const st = d.settle || {};
+    const n = d.counters || {};
+    const vt = c.virtual_time || '—';
+    const paused = !!e.paused;
+
+    $('dbgStats').innerHTML = [
+      ['模拟时间', vt.slice(11), vt.slice(0, 10) + ' · UTC'],
+      ['时间偏移', c.offset_text || '0 秒', '真实 ' + (c.real_time || '—').slice(11)],
+      ['加速档位', c.accelerated ? (c.speed_ratio + '×') : '实时',
+        (c.step_minutes || 0) + ' 分钟 / tick'],
+      ['行情状态', paused ? '已暂停' : '运行中',
+        'tick ' + (e.ticks || 0) + ' · 间隔 ' + (e.interval || 0) + 's'],
+      ['未成交委托', String(n.open_orders || 0), '成交 ' + (n.trades || 0) + ' 笔'],
+      ['上次结算', (st.last_period || '未结算').slice(5) || '未结算',
+        st.mode === 'manual' ? '手动模式' : ('每 ' + (st.period_hours || 24) + ' 小时自动')],
+    ].map(([k, v, s]) => `
+      <div class="dbg-stat">
+        <span>${esc(k)}</span><b>${esc(v)}</b><i>${esc(s)}</i>
+      </div>`).join('');
+
+    const seg = $('dbgSpeedSeg');
+    seg.innerHTML = (d.presets || []).map((p) => `
+      <button data-act="speed" data-value="${Number(p.value)}"
+        class="${Number(p.value) === Number(c.step_minutes || 0) ? 'active' : ''}"
+      >${esc(p.label)}</button>`).join('');
+    if (document.activeElement !== $('dbgSpeedCustom')) {
+      $('dbgSpeedCustom').value = c.step_minutes || 0;
+    }
+
+    const pauseBtn = $('dbgPauseBtn');
+    pauseBtn.textContent = paused ? '继续播放' : '暂停行情';
+    pauseBtn.dataset.value = paused ? '0' : '1';
+    pauseBtn.classList.toggle('warn', paused);
+    const tag = $('dbgPauseTag');
+    tag.textContent = paused ? '已暂停' : '运行中';
+    tag.className = 'dbg-tag' + (paused ? ' warn' : '');
+
+    $('dbgSettleMode').querySelectorAll('[data-act]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.value === (st.mode || 'auto'));
+    });
+    $('dbgSettlePeriod').querySelectorAll('[data-act]').forEach((btn) => {
+      btn.classList.toggle('active',
+        Number(btn.dataset.value) === Number(st.period_hours || 24));
+    });
+    $('dbgSettleInfo').textContent =
+      `当前周期 ${st.current_period || '—'} · 上次结算 ${st.last_period || '未结算'}` +
+      (st.last_at ? `（${st.last_at}）` : '');
+
+    const note = $('dbgEngineNote');
+    if (note) {
+      note.textContent = e.last_error
+        ? ('最近一次错误：' + e.last_error)
+        : `已跑 ${e.ticks || 0} 个 tick，没有报错。`;
+    }
+
+    renderDbgSnapshots();
+  }
+
+  function renderDbgSnapshots() {
+    const box = $('dbgSnapshots');
+    const rows = DBG.snaps || [];
+    $('dbgSnapHint').textContent = rows.length ? `最近 ${rows.length} 条` : '暂无';
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty">还没有结算记录。点「立即结算」会写入一条。</div>';
+      return;
+    }
+    box.innerHTML = `
+      <table>
+        <thead><tr>
+          <th>结算周期</th><th>账户</th><th class="num">总资产</th>
+          <th class="num">可用</th><th class="num">持仓市值</th><th class="num">周期盈亏</th>
+        </tr></thead>
+        <tbody>
+        ${rows.map((r) => `
+          <tr>
+            <td class="mono">${esc(r.period)}</td>
+            <td>${esc(r.display_name || r.username || ('#' + r.user_id))}</td>
+            <td class="num">${money(r.total_asset)}</td>
+            <td class="num muted">${money(r.cash)}</td>
+            <td class="num">${money(r.market_value)}</td>
+            <td class="num ${pnlClass(r.pnl)}">${money(r.pnl)}</td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`;
+  }
+
+  function bindDebug() {
+    if (DBG.bound) return;
+    DBG.bound = true;
+    $('pane-debug').addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-act]');
+      if (!btn) return;
+      const act = btn.dataset.act;
+      const value = btn.dataset.value;
+      try {
+        if (act === 'speed') {
+          $('dbgSpeedCustom').value = value;
+          await dbgApplySpeed(Number(value));
+        } else if (act === 'apply-speed') {
+          await dbgApplySpeed(Number($('dbgSpeedCustom').value) || 0);
+        } else if (act === 'reset-clock') {
+          await dbgResetClock();
+        } else if (act === 'pause') {
+          await dbgPause(value === '1');
+        } else if (act === 'tick-once') {
+          await dbgTicks(1);
+        } else if (act === 'step') {
+          await dbgStep(Number(value));
+        } else if (act === 'step-custom') {
+          await dbgStep(Number($('dbgStepCustom').value) || 1);
+        } else if (act === 'goto') {
+          await dbgGoto();
+        } else if (act === 'ticks') {
+          await dbgTicks(Number($('dbgTickCount').value) || 1);
+        } else if (act === 'settle-once') {
+          await dbgSettle(1, false);
+        } else if (act === 'settle-multi') {
+          await dbgSettle(Number($('dbgSettleTimes').value) || 1, true);
+        } else if (act === 'settle-mode') {
+          await dbgSettleConfig({ mode: value });
+        } else if (act === 'settle-period') {
+          await dbgSettleConfig({ hours: Number(value) });
+        } else if (act === 'clear-log') {
+          DBG.log = [];
+          renderDbgLog();
+        }
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+    renderDbgLog();
+  }
+
+  async function dbgApplySpeed(minutes) {
+    const res = await api('/api/admin/debug/time', {
+      method: 'POST', body: { action: 'set_speed', minutes },
+    });
+    applyDebugStatus(res);
+    dbgLog(minutes > 0
+      ? `加速档位 → ${res.status.clock.speed_label}（${minutes} 分钟/tick）`
+      : '已恢复实时速度');
+    toast(minutes > 0 ? `已加速到 ${res.status.clock.speed_label}` : '已恢复实时速度');
+  }
+
+  async function dbgResetClock() {
+    if (!confirm('回到实时？虚拟时间会重置为真实时间，并关闭加速档位。')) return;
+    const res = await api('/api/admin/debug/time', {
+      method: 'POST', body: { action: 'reset' },
+    });
+    applyDebugStatus(res);
+    dbgLog('回到实时 → ' + res.status.clock.virtual_time);
+    toast('已回到实时时间');
+    await refreshAll(false);
+  }
+
+  async function dbgPause(paused) {
+    const res = await api('/api/admin/debug/pause', {
+      method: 'POST', body: { paused: paused ? 1 : 0 },
+    });
+    applyDebugStatus(res);
+    dbgLog(paused ? '行情已暂停（虚拟时间冻结）' : '行情已继续');
+    toast(paused ? '已暂停：价格与虚拟时间都停住' : '已继续播放');
+  }
+
+  async function dbgStep(minutes) {
+    if (!Number.isFinite(minutes) || minutes <= 0) return toast('步进分钟数要大于 0', 'warn');
+    const res = await api('/api/admin/debug/time', {
+      method: 'POST', body: { action: 'step', minutes },
+    });
+    applyDebugStatus(res);
+    dbgLog(`前进 ${minutes} 分钟 → ${res.status.clock.virtual_time}`
+      + (res.settled ? `（补结算 ${res.period}）` : ''));
+    toast(`时间已前进 ${minutes} 分钟`);
+    await refreshAll(false);
+  }
+
+  async function dbgGoto() {
+    const at = $('dbgGoto').value.trim();
+    if (!at) return toast('请先填写要跳转到的时间（UTC）', 'warn');
+    const res = await api('/api/admin/debug/time', {
+      method: 'POST', body: { action: 'jump', at },
+    });
+    applyDebugStatus(res);
+    dbgLog(`跳转到 ${at} → ${res.status.clock.virtual_time}`
+      + (res.settled ? `（补结算 ${res.period}）` : ''));
+    toast('已跳转到 ' + res.status.clock.virtual_time);
+    await refreshAll(false);
+  }
+
+  async function dbgTicks(count) {
+    if (!Number.isFinite(count) || count <= 0) return toast('tick 数量要大于 0', 'warn');
+    const res = await api('/api/admin/debug/ticks', {
+      method: 'POST', body: { count },
+    });
+    applyDebugStatus(res);
+    dbgLog(`行情快进 ${res.advanced} tick（累计 ${res.ticks}）`);
+    toast(`已快进 ${res.advanced} 个 tick`);
+    await refreshAll(false);
+  }
+
+  async function dbgSettle(times, advance) {
+    if (advance && !confirm(`将连续跨过 ${times} 个结算周期并各写一次快照，继续？`)) return;
+    const res = await api('/api/admin/debug/settle', {
+      method: 'POST', body: { times, advance: advance ? 1 : 0 },
+    });
+    applyDebugStatus(res);
+    const periods = res.periods || [];
+    dbgLog(advance
+      ? `连过 ${periods.length} 个周期 → ${periods[periods.length - 1] || '—'}`
+      : `立即结算 ${periods[0] || '—'}`);
+    toast(advance ? `已结算 ${periods.length} 个周期` : '已写入本期快照');
+    await loadDebug(true);
+  }
+
+  async function dbgSettleConfig(payload) {
+    const res = await api('/api/admin/debug/settle-config', {
+      method: 'POST', body: payload,
+    });
+    applyDebugStatus(res);
+    const st = res.status.settle;
+    dbgLog(`结算设置 → ${st.mode === 'manual' ? '手动' : '自动'} / ${st.period_hours}h`);
+    toast(st.mode === 'manual' ? '已切换为手动结算' : `已切换为每 ${st.period_hours} 小时自动结算`);
+  }
+
   // ============================================================ 登录
   function openLogin(message) {
     $('loginModal').classList.remove('hidden');
@@ -840,11 +1121,17 @@
     document.querySelectorAll('.tab-pane').forEach((el) => {
       el.classList.toggle('active', el.id === 'pane-' + name);
     });
+    // 调试台内容多，打开时把 K 线图让出空间
+    const center = document.querySelector('.center');
+    if (center) center.classList.toggle('dbg-mode', name === 'debug');
     if (name === 'admin') loadAdmin(false);
+    if (name === 'debug') loadDebug(false);
+    if (name !== 'debug') renderChart();
   }
 
   function bindEvents() {
     $('orderForm').addEventListener('submit', submitOrder);
+    bindDebug();
     document.querySelectorAll('#sideSwitch button').forEach((btn) => {
       btn.addEventListener('click', () => setSide(btn.dataset.side));
     });
