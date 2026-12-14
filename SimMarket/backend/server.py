@@ -167,9 +167,13 @@ _stop_flag = threading.Event()
 def _market_loop(market: MarketEngine) -> None:
     while not _stop_flag.is_set():
         try:
-            market.tick()
-            trading_service.tick_orders(market)
+            # tick() 返回 False = 调试台把行情暂停了，这一轮什么都不做。
+            # 暂停时连结算检查也跳过：时间都冻住了，不该再冒出新的结算周期。
+            if market.tick():
+                trading_service.tick_orders(market)
+                trading_service.auto_settle()
         except Exception as exc:      # 单轮出错不能让行情停摆
+            market.last_error = f"{type(exc).__name__}: {exc}"
             print(f"[SimMarket] 行情推进出错：{exc}")
         waited = 0.0
         while waited < config.TICK_INTERVAL and not _stop_flag.is_set():
@@ -181,8 +185,8 @@ def bootstrap() -> tuple[ExchangeClock, MarketEngine]:
     db.init_db()
     admin_service.ensure_admin()
     clock = ExchangeClock()
+    RT.clock = clock                 # 先挂上时钟，种子 K 线才会用虚拟时间
     market = MarketEngine(clock)
-    RT.clock = clock
     RT.market = market
     return clock, market
 
@@ -199,7 +203,9 @@ def serve(host: str = config.HOST, port: int = config.PORT,
     print("=" * 58)
     print("  SimMarket 模拟币交所已启动")
     print(f"  交易终端： {url}")
-    print(f"  管理员：   {config.ADMIN_USERNAME} / {config.ADMIN_PASSWORD}")
+    print(f"  管理员：   {config.ADMIN_USERNAME}"
+          f"（密码见 data/admin_password.txt 或首次启动日志）")
+    print("  调试台：   交易终端 →「调试台」标签（需管理员登录）")
     print("  按 Ctrl + C 停止服务")
     print("=" * 58)
 

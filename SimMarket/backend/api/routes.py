@@ -10,11 +10,15 @@ from __future__ import annotations
 
 from ..errors import ApiError
 from ..runtime import RT, require_clock, require_market
-from ..services import (account_service, admin_service, market_service,
-                        trading_service)
+from ..services import (account_service, admin_service, debug_service,
+                        market_service, trading_service)
 from .router import Request, Router
 
 router = Router()
+
+
+def _require_admin(req: Request) -> None:
+    _require_admin(req)
 
 
 # ============================================================ 健康检查
@@ -153,22 +157,76 @@ def trades(req: Request):
 # ============================================================ 管理员
 @router.get("/api/admin/stats")
 def admin_stats(req: Request):
-    if not req.is_admin:
-        raise ApiError("需要管理员权限", 403, "need_admin")
+    _require_admin(req)
     return admin_service.stats()
+
+
+# ============================================================ 调试台（需管理员）
+# 这一组是「拧时间」的操作台。所有动作都写审计日志，
+# 边界检查（能不能往回跳、一次最多跑多少）都在 debug_service 里。
+@router.get("/api/admin/debug")
+def admin_debug_status(req: Request):
+    _require_admin(req)
+    return debug_service.status()
+
+
+@router.post("/api/admin/debug/time")
+def admin_debug_time(req: Request):
+    _require_admin(req)
+    action = str(req.arg("action") or "").strip()
+    if action == "set_speed":
+        return {"status": debug_service.set_speed(req.user, req.arg("minutes", 0))}
+    if action == "step":
+        return debug_service.step(req.user, req.arg("minutes", 60))
+    if action == "jump":
+        return debug_service.jump_to(req.user, str(req.arg("at") or ""))
+    if action == "reset":
+        return debug_service.reset_clock(req.user)
+    raise ApiError("action 只能是 set_speed / step / jump / reset",
+                   400, "bad_action")
+
+
+@router.post("/api/admin/debug/pause")
+def admin_debug_pause(req: Request):
+    _require_admin(req)
+    return {"status": debug_service.set_paused(req.user, req.arg("paused", 1))}
+
+
+@router.post("/api/admin/debug/ticks")
+def admin_debug_ticks(req: Request):
+    _require_admin(req)
+    return debug_service.fast_forward(req.user, req.arg("count", 1))
+
+
+@router.post("/api/admin/debug/settle")
+def admin_debug_settle(req: Request):
+    _require_admin(req)
+    return debug_service.settle_now(req.user, req.arg("times", 1),
+                                    req.arg("advance", 0))
+
+
+@router.post("/api/admin/debug/settle-config")
+def admin_debug_settle_config(req: Request):
+    _require_admin(req)
+    return {"status": debug_service.set_settle_config(
+        req.user, req.arg("mode"), req.arg("hours"))}
+
+
+@router.get("/api/admin/debug/snapshots")
+def admin_debug_snapshots(req: Request):
+    _require_admin(req)
+    return {"items": debug_service.snapshots(req.arg_int("limit", 30))}
 
 
 @router.get("/api/admin/users")
 def admin_users(req: Request):
-    if not req.is_admin:
-        raise ApiError("需要管理员权限", 403, "need_admin")
+    _require_admin(req)
     return {"items": admin_service.list_users()}
 
 
 @router.post("/api/admin/adjust")
 def admin_adjust(req: Request):
-    if not req.is_admin:
-        raise ApiError("需要管理员权限", 403, "need_admin")
+    _require_admin(req)
     user_id = req.arg_int("user_id", 0)
     amount = req.arg_float("amount", 0.0)
     return admin_service.adjust_cash(req.user, user_id, amount,
@@ -177,7 +235,6 @@ def admin_adjust(req: Request):
 
 @router.post("/api/admin/reset")
 def admin_reset(req: Request):
-    if not req.is_admin:
-        raise ApiError("需要管理员权限", 403, "need_admin")
+    _require_admin(req)
     user_id = req.arg_int("user_id", 0)
     return admin_service.reset_user(req.user, user_id)

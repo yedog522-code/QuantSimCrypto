@@ -31,6 +31,19 @@ TICK_INTERVAL = 2.0
 DEFAULT_STEP_MINUTES = 0.0
 MAX_STEP_MINUTES = 1440.0
 
+# 调试台的时间范围约束
+#   单次手动步进 / 跳转最多走 30 天；
+#   虚拟时间最多领先真实时间 365 天，防止一觉醒来时间跑到 3026 年。
+MAX_ADVANCE_MINUTES = 60 * 24 * 30
+MAX_OFFSET_DAYS = 365
+
+# 结算：周期长度（虚拟小时）与默认触发方式
+#   auto   = 跨过周期边界自动结算（行情 tick 检查 + 时间瞬移后补算）
+#   manual = 只能点「立即结算」
+SETTLE_PERIOD_OPTIONS = [1, 4, 8, 24]
+DEFAULT_SETTLE_PERIOD_HOURS = 24
+DEFAULT_SETTLE_MODE = "auto"
+
 # K 线周期（秒）
 TIMEFRAME_SECONDS = 3600
 # 预生成多少根历史 K 线

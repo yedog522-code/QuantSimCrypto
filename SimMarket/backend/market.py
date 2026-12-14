@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 import random
 import threading
+import time
 import zlib
 from datetime import datetime, timezone
 
@@ -49,6 +50,11 @@ class MarketEngine:
         self._state: dict[str, dict] = {}
         self._klines: dict[str, list[dict]] = {}
         self._rng = random.Random(20261213)
+        # 调试台要读的运行状态
+        self.ticks = 0
+        self.last_tick_at = 0.0
+        self.last_error = ""
+        self.paused = False
         self._init_symbols()
         self._load_or_seed_klines()
 
@@ -171,7 +177,15 @@ class MarketEngine:
                     state["low"], state["volume"], db.now_str(), symbol))
 
     # ------------------------------------------------------------ 推进
-    def tick(self) -> None:
+    def tick(self, force: bool = False) -> bool:
+        """推进一格行情。返回 False 表示被暂停拦住了、什么都没做。
+
+        force=True 用于调试台的「单步 / 快进」：那是人主动按的，
+        即使行情暂停也要真的走一格。
+        """
+        if self.paused and not force:
+            return False
+
         self.clock.advance_tick()
         now = self.clock.now()
         day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -214,6 +228,69 @@ class MarketEngine:
                         " low=?, volume=?, updated_at=? WHERE symbol=?",
                         (price, state["prev_close"], state["open"], state["high"],
                          state["low"], state["volume"], db.now_str(), symbol))
+
+        self.ticks += 1
+        self.last_tick_at = time.time()
+        return True
+
+    def fast_forward(self, count: int) -> int:
+        """调试台「快进」：同步连跑 N 个 tick，不等真实时间。
+
+        每个 tick 都走完整流程（推进价格 → 撮合挂单 → 结算检查），
+        所以快进出来的成交、快照和真实跑 N 个 tick 是一回事。
+        暂停状态下也会执行 —— 那是人主动按的按钮。
+        """
+        from .services import trading_service
+
+        done = 0
+        for _ in range(max(0, int(count))):
+            if not self.tick(force=True):
+                break
+            try:
+                trading_service.tick_orders(self)
+                trading_service.auto_settle()
+            except Exception as exc:       # 快进中途出错要留痕，但不能把请求打断
+                self.last_error = f"{type(exc).__name__}: {exc}"
+            done += 1
+        return done
+
+    def set_paused(self, paused: bool) -> dict:
+        """暂停 / 恢复：行情推进与虚拟时间一起停，账本时间戳也一起停。"""
+        self.paused = bool(paused)
+        self.clock.set_paused(self.paused)
+        return self.status()
+
+    def status(self) -> dict:
+        return {
+            "running": not self.paused,
+            "paused": self.paused,
+            "ticks": self.ticks,
+            "last_tick_at": self.last_tick_at,
+            "interval": config.TICK_INTERVAL,
+            "last_error": self.last_error,
+        }
+
+    def reset_period_baseline(self) -> int:
+        """结算时重置「周期基准」：让 24h 涨跌幅从这一刻重新起算。
+
+        只改基准（prev_close / open / high / low / 成交量），不改最新价 ——
+        结算不是行情事件，价格不该跳。
+        """
+        ts = db.now_str()
+        with self._lock:
+            for state in self._state.values():
+                last = state["last"]
+                state["prev_close"] = last
+                state["open"] = last
+                state["high"] = last
+                state["low"] = last
+                state["volume"] = 0.0
+                state["prev_ret"] = 0.0
+                db.execute(
+                    "UPDATE symbols SET prev_close=?, open=?, high=?, low=?,"
+                    " volume=0, updated_at=? WHERE symbol=?",
+                    (last, last, last, last, ts, state["symbol"]))
+            return len(self._state)
 
     def _update_kline(self, symbol: str, now: int, price: float) -> None:
         bucket = now - now % config.TIMEFRAME_SECONDS

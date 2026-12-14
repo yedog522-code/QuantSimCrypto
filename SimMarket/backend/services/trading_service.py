@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime, timezone
 
 from .. import config, db
 from ..errors import ApiError
@@ -501,3 +502,128 @@ def list_trades(user_id: int, limit: int = 60) -> list[dict]:
 
 def account_snapshot(user_id: int) -> dict:
     return get_account(user_id)
+
+
+# ---------------------------------------------------------------- 结算
+"""结算在币圈是什么
+
+股票模拟盘有「收盘」，所以结算 = 换日：恢复 T+1、重置基准、写快照。
+币圈 7×24 没有收盘，但**账务仍然需要周期**，否则资产曲线没有刻度，
+「这周赚了多少」只能靠人肉记账。所以这里的结算做三件事：
+
+    1. 重置行情周期基准 —— 让 24h 涨跌幅从结算点重新起算
+    2. 给每个账户写一条资产快照 —— 资产曲线的最小刻度
+    3. 记下「上次结算周期」—— 下一次靠它判断该不该再结算
+
+触发方式有三种，见 auto_settle / debug_service.settle_now。
+"""
+
+_SETTLE_LOCK = threading.RLock()
+
+
+def settle_period_hours() -> float:
+    """结算周期长度（虚拟小时）。默认 24，可选 1 / 4 / 8 / 24。"""
+    hours = db.get_float("settle_period_hours", float(config.DEFAULT_SETTLE_PERIOD_HOURS))
+    return hours if hours > 0 else float(config.DEFAULT_SETTLE_PERIOD_HOURS)
+
+
+def settle_mode() -> str:
+    """auto = 跨周期自动结算；manual = 只能手动点。"""
+    mode = (db.get_setting("settle_mode", config.DEFAULT_SETTLE_MODE) or "").strip().lower()
+    return mode if mode in ("auto", "manual") else config.DEFAULT_SETTLE_MODE
+
+
+def period_key(ts: int | None = None) -> str:
+    """把时刻截断到结算周期，得到「周期键」，例如 2026-12-14 00:00。"""
+    if ts is None:
+        from ..runtime import require_clock
+        ts = require_clock().now()
+    hours = settle_period_hours()
+    moment = datetime.fromtimestamp(int(ts), tz=timezone.utc)
+    if hours >= 24:
+        return moment.strftime("%Y-%m-%d 00:00")
+    block = int(moment.hour // hours)
+    start = moment.replace(hour=int(block * hours), minute=0, second=0, microsecond=0)
+    return start.strftime("%Y-%m-%d %H:%M")
+
+
+def settle(force: bool = False) -> dict:
+    """结算一次。force=False 时，同一周期只结算一次（重复调用是空操作）。
+
+    返回 {settled, period, day, accounts, at}。
+    """
+    from ..runtime import require_clock, require_market
+
+    with _SETTLE_LOCK:
+        clock = require_clock()
+        key = period_key(clock.now())
+        day = clock.today_str()
+        last = db.get_setting("last_settle_period", "")
+        if not force and last == key:
+            return {"settled": False, "period": key, "day": day,
+                    "accounts": 0, "at": db.get_setting("last_settle_at", "")}
+
+        # 1) 行情周期基准：只有跨过「日界」才重置，让 24h 涨跌幅从新的一天起算。
+        #    结算周期可能是 1 小时，但「24h 高低」不该每小时清零一次，
+        #    所以基准重置跟日期走，快照跟结算周期走，两者解耦。
+        #    首次结算不动它，保留种子行情的高低开收，否则一启动全是 0。
+        if last and day != db.get_setting("last_settle_day", ""):
+            try:
+                require_market().reset_period_baseline()
+            except Exception:
+                pass
+
+        # 2) 逐账户写快照
+        ts = db.now_str()
+        accounts = 0
+        with db.LOCK:
+            with db.tx() as conn:
+                for acc in conn.execute("SELECT * FROM accounts").fetchall():
+                    uid = acc["user_id"]
+                    row = conn.execute(
+                        "SELECT COALESCE(SUM(p.qty * s.last_price), 0) FROM positions p"
+                        " JOIN symbols s ON s.symbol = p.symbol"
+                        " WHERE p.user_id = ? AND p.qty > 0", (uid,)).fetchone()
+                    market_value = round(float(row[0] or 0), 2)
+                    total = round(float(acc["cash"]) + float(acc["frozen_cash"])
+                                  + market_value, 2)
+                    prev = conn.execute(
+                        "SELECT total_asset FROM asset_snapshots WHERE user_id = ?"
+                        " AND period < ? ORDER BY period DESC LIMIT 1",
+                        (uid, key)).fetchone()
+                    base = (float(prev["total_asset"]) if prev
+                            else float(acc["initial_capital"] or total))
+                    conn.execute(
+                        "INSERT INTO asset_snapshots(user_id, period, day, total_asset,"
+                        " cash, frozen_cash, market_value, pnl, created_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?)"
+                        " ON CONFLICT(user_id, period) DO UPDATE SET"
+                        " total_asset=excluded.total_asset, cash=excluded.cash,"
+                        " frozen_cash=excluded.frozen_cash,"
+                        " market_value=excluded.market_value, pnl=excluded.pnl,"
+                        " created_at=excluded.created_at",
+                        (uid, key, day, total, round(float(acc["cash"]), 2),
+                         round(float(acc["frozen_cash"]), 2), market_value,
+                         round(total - base, 2), ts))
+                    accounts += 1
+
+        # 3) 记账：下次靠它判断该不该再结算
+        db.set_setting("last_settle_period", key)
+        db.set_setting("last_settle_day", day)
+        db.set_setting("last_settle_at", ts)
+        return {"settled": True, "period": key, "day": day,
+                "accounts": accounts, "at": ts}
+
+
+def auto_settle() -> dict:
+    """行情 tick / 时间瞬移之后调用：该结算就结算。
+
+    这是「定时」与「事件驱动」两种触发方式的共同入口：
+    定时靠 tick 周期性调用，事件驱动靠步进/跳转/快进后立即调用。
+    模式为 manual 时直接跳过，把节奏交给人。
+    """
+    if settle_mode() != "auto":
+        return {"settled": False, "period": period_key(), "mode": "manual",
+                "day": "", "accounts": 0, "at": ""}
+    return settle()
+

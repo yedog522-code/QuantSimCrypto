@@ -63,6 +63,19 @@ def ensure_admin() -> None:
     print(f"           密码同时保存在 {PASSWORD_FILE}")
 
 
+def audit(actor: dict, action: str, detail: str = "") -> None:
+    """写一条审计日志：调试台拧了哪个旋钮，事后都能查。"""
+    actor = actor or {}
+    try:
+        db.execute(
+            "INSERT INTO audit_logs(actor_id, actor_name, action, detail, created_at)"
+            " VALUES(?,?,?,?,?)",
+            (actor.get("id"), actor.get("username", ""), action,
+             detail or "", db.now_str()))
+    except Exception:
+        pass          # 审计失败不能把调试操作本身带崩
+
+
 def stats() -> dict:
     users = db.scalar("SELECT COUNT(*) FROM users", default=0)
     orders = db.scalar("SELECT COUNT(*) FROM orders", default=0)
@@ -155,20 +168,46 @@ def reset_user(actor: dict, user_id: int) -> dict:
     return {"ok": True}
 
 
+def _settle_after_advance() -> None:
+    """时间被拨动之后补一次「该不该结算」的判断。
+
+    手动步进、跳转、快进都可能一口气跨过好几个结算周期，
+    不能等下一个 tick 才发现。结算失败不能把时间控制本身带崩。
+    """
+    try:
+        from . import trading_service
+        trading_service.auto_settle()
+    except Exception:
+        pass
+
+
 def time_control(clock: ExchangeClock, payload: dict) -> dict:
+    """旧版时间接口（QuantCrypto 在用）：始终返回 clock.status()。
+
+    注意 clock.step() 返回的是「推进了多少秒」，不是状态，
+    所以这里统一补一次 status()，别把 float 当字典用。
+    """
     action = str(payload.get("action") or "").strip()
     try:
         if action == "set_speed":
             return clock.set_speed(payload.get("minutes", 0))
         if action == "step":
-            return clock.step(payload.get("minutes", 60))
+            clock.step(payload.get("minutes", 60))
+            _settle_after_advance()
+            return clock.status()
         if action == "jump":
-            return clock.jump(str(payload.get("at") or ""))
+            clock.jump(str(payload.get("at") or ""))
+            _settle_after_advance()
+            return clock.status()
         if action == "reset":
-            return clock.reset()
+            clock.reset()
+            _settle_after_advance()
+            return clock.status()
         if action == "fast_forward":
             count = int(float(payload.get("count") or 24))
-            return clock.step(count * 60)
+            clock.step(count * 60)
+            _settle_after_advance()
+            return clock.status()
     except ValueError as exc:
         raise ApiError(str(exc), 400, "bad_param") from None
     raise ApiError("action 只能是 set_speed / step / jump / reset / fast_forward",

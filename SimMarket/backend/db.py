@@ -22,6 +22,21 @@ _CONN: sqlite3.Connection | None = None
 
 
 def now_str() -> str:
+    """当前「模拟市场时间」，由调试台的虚拟时钟决定（默认等于真实时间）。
+
+    为什么不在各处直接写 datetime.now()：一旦调试台把时间加速或暂停，
+    委托、成交、K 线、审计日志必须用同一根时间轴，否则「行情飞了、
+    账本还停在昨天」，对账时根本看不出问题出在哪。
+
+    时钟还没建好（建表、建管理员那几步）时退回真实时间。
+    """
+    try:
+        from . import clock as clock_module
+        current = clock_module.current()
+        if current is not None:
+            return current.now_str()
+    except Exception:
+        pass
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -98,6 +113,25 @@ def get_setting(key: str, default: str = "") -> str:
 def set_setting(key: str, value: str) -> None:
     execute("INSERT INTO settings(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+
+
+def get_float(key: str, default: float = 0.0) -> float:
+    try:
+        return float(get_setting(key, str(default)) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def get_int(key: str, default: int = 0) -> int:
+    try:
+        return int(float(get_setting(key, str(default)) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+def get_bool(key: str, default: bool = True) -> bool:
+    raw = (get_setting(key, "1" if default else "0") or "").strip().lower()
+    return raw in ("1", "true", "on", "yes")
 
 
 def all_settings() -> dict:

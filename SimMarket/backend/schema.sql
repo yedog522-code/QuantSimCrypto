@@ -132,6 +132,22 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 
+-- 资产快照：每个「结算周期」每个账户一条，调试台靠它堆出资产曲线
+CREATE TABLE IF NOT EXISTS asset_snapshots (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id      INTEGER NOT NULL,
+    period       TEXT    NOT NULL,              -- 结算周期键，如 2026-12-14 00:00
+    day          TEXT    NOT NULL,              -- 该周期对应的虚拟日期
+    total_asset  REAL    NOT NULL,
+    cash         REAL    NOT NULL,
+    frozen_cash  REAL    NOT NULL DEFAULT 0,
+    market_value REAL    NOT NULL DEFAULT 0,
+    pnl          REAL    NOT NULL DEFAULT 0,    -- 相对上一个周期的盈亏
+    created_at   TEXT    NOT NULL,
+    UNIQUE(user_id, period)
+);
+CREATE INDEX IF NOT EXISTS idx_snapshots_period ON asset_snapshots(period DESC);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     actor_id   INTEGER,
