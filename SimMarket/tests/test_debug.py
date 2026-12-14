@@ -218,6 +218,54 @@ class DebugConsoleTest(unittest.TestCase):
         virtual = self.clock.status()["virtual_time"]
         self.assertEqual(stamp, virtual)
 
+    # ------------------------------------------------------------ 接口鉴权
+    def test_18_debug_routes_require_admin(self) -> None:
+        """走一遍真实的 HTTP 路由：非管理员 403，管理员 200。
+
+        这条测试是为一个真实事故补的：管理员校验的辅助函数曾经被写成了
+        自我递归，所有 /api/admin/* 一调就 RecursionError、连接被掐断。
+        只测 service 层永远发现不了，必须从路由入口打进去。
+        """
+        from backend import security
+        from backend.api.routes import router
+
+        # 建一个真管理员（直接写库，避开 data/admin_password.txt）
+        ts = db.now_str()
+        pwd_hash, salt = security.hash_password("admin-test-123")
+        with db.LOCK:
+            with db.tx() as conn:
+                cur = conn.execute(
+                    "INSERT INTO users(username, display_name, password_hash, salt,"
+                    " role, status, created_at, last_login_at)"
+                    " VALUES('dbgadmin','调试管理员',?,?,'admin','active',?,?)",
+                    (pwd_hash, salt, ts, ts))
+                admin_id = cur.lastrowid
+                conn.execute(
+                    "INSERT INTO accounts(user_id, cash, frozen_cash, initial_capital,"
+                    " realized_pnl, total_fee, updated_at) VALUES(?,0,0,0,0,0,?)",
+                    (admin_id, ts))
+
+        admin_token = security.make_token(admin_id, "admin")
+        user_token = security.make_token(self.uid, "trader")
+
+        status, payload = router.dispatch(
+            "GET", "/api/admin/debug", {}, {},
+            {"Authorization": f"Bearer {admin_token}"})
+        self.assertEqual(status, 200)
+        self.assertIn("clock", payload)
+
+        status, payload = router.dispatch(
+            "GET", "/api/admin/debug", {}, {},
+            {"Authorization": f"Bearer {user_token}"})
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["error"]["code"], "need_admin")
+
+        # 旧的统计接口也走同一个校验，顺手确认没被改坏
+        status, _ = router.dispatch(
+            "GET", "/api/admin/stats", {}, {},
+            {"Authorization": f"Bearer {admin_token}"})
+        self.assertEqual(status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

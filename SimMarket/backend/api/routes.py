@@ -18,7 +18,8 @@ router = Router()
 
 
 def _require_admin(req: Request) -> None:
-    _require_admin(req)
+    if not req.is_admin:
+        raise ApiError("需要管理员权限", 403, "need_admin")
 
 
 # ============================================================ 健康检查
