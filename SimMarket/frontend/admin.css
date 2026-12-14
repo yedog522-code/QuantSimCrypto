@@ -1,0 +1,110 @@
+/* ============================================================
+   SimMarket 控制台（/admin）
+   ------------------------------------------------------------
+   复用 style.css 里的组件（按钮、卡片、表格、调试台网格），
+   这里只补「整页布局」和登录卡片。颜色一律走 tokens.css。
+   ============================================================ */
+
+/* 交易端是满屏三段式布局，控制台是一张长页面，body 要改回正常滚动 */
+body.admin-page {
+  display: block;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 100vh;
+}
+
+/* ------------------------------ 登录 ------------------------------ */
+.auth-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+  background: var(--mask);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--s4);
+}
+.auth-card {
+  width: 100%;
+  max-width: 380px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-md);
+  padding: var(--s5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s3);
+}
+.auth-card .brand { min-width: 0; }
+.auth-card .brand-text h1 { font-size: 16px; }
+.auth-submit {
+  width: 100%;
+  padding: 9px;
+  margin-top: var(--s1);
+}
+.auth-card .param-help code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-sm);
+  padding: 1px 4px;
+}
+.auth-card a { color: var(--accent-text); text-decoration: none; }
+.auth-card a:hover { text-decoration: underline; }
+
+/* ------------------------------ 顶栏 ------------------------------ */
+.admin-headline {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ------------------------------ 主体 ------------------------------ */
+.admin-main {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: var(--s4) var(--s4) var(--s6);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s4);
+}
+.admin-block {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  overflow: hidden;
+}
+.block-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--border-soft);
+}
+.block-head h2 {
+  font-family: var(--font-serif);
+  font-size: 14px;
+  font-weight: 600;
+}
+.block-head .hint { margin-left: auto; text-align: right; }
+
+/* 概览那一条：卡片自带内边距，这里只补外层 */
+.admin-block > .dbg-stats { padding: var(--s3); }
+
+/* 用户表 */
+.admin-table { max-height: 420px; overflow: auto; }
+.admin-table .empty { padding: var(--s6) var(--s4); }
+
+@media (max-width: 720px) {
+  .admin-main { padding: var(--s3) var(--s2) var(--s5); }
+  .admin-headline { display: none; }
+  .block-head .hint { display: none; }
+}

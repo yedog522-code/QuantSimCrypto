@@ -90,8 +90,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------ 静态文件
     def _serve_static(self, path: str) -> None:
+        # /admin 是控制台（调试台 + 用户与资金），不带扩展名也能直接打开，
+        # 这样地址栏里是干净的 http://127.0.0.1:8810/admin
         if path in ("/", "", "/index.html"):
             relative = "index.html"
+        elif path.rstrip("/") in ("/admin", "/admin.html"):
+            relative = "admin.html"
         else:
             relative = path.lstrip("/")
 
