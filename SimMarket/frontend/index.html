@@ -65,6 +65,24 @@
       <div class="acc-row"><span>持仓市值</span><b id="accMv">—</b></div>
       <div class="acc-row"><span>累计盈亏</span><b id="accPnl">—</b></div>
       <div class="acc-row sub"><span>手续费</span><b id="accFee">—</b></div>
+      <div class="acc-row"><span>杠杆</span><b id="accLeverage">1x</b></div>
+      <div class="acc-row"><span>负债</span><b id="accDebt">—</b></div>
+      <div class="acc-row sub"><span>保证金率</span><b id="accMargin">—</b></div>
+      <div class="acc-row sub"><span>累计利息</span><b id="accInterest">—</b></div>
+      <div class="leverage-box">
+        <div class="leverage-row">
+          <label for="leverageSelect">调整杠杆</label>
+          <select id="leverageSelect" title="账户杠杆倍数：1x = 不加杠杆">
+            <option value="1">1x</option>
+            <option value="2">2x</option>
+            <option value="3">3x</option>
+            <option value="5">5x</option>
+            <option value="10">10x</option>
+          </select>
+          <button class="mini-btn" id="btnLeverage" type="button">应用</button>
+        </div>
+        <div class="leverage-hint" id="leverageHint">借入差额按日计息，卖出/撤单自动还款</div>
+      </div>
     </div>
   </aside>
 

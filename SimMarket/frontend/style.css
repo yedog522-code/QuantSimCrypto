@@ -147,6 +147,30 @@ body {
 }
 .acc-row b { font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
 .acc-row.sub b { font-size: 11px; color: var(--text-dim); }
+.acc-row b.warn { color: var(--warn); }
+.acc-row b.danger { color: var(--danger); }
+
+/* 杠杆设置：账户卡片里的一小块，和账户数字同一视觉层级 */
+.leverage-box {
+  margin: var(--s2) var(--s3) 0;
+  padding: var(--s2) var(--s2) var(--s1);
+  background: var(--surface-2);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-md);
+}
+.leverage-row { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
+.leverage-row label { flex: none; color: var(--text-faint); }
+.leverage-row select {
+  flex: 1 1 auto; min-width: 0;
+  padding: 4px 6px; font-size: 11px; font-family: inherit;
+  background: var(--field-bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: var(--r-sm, 6px);
+  outline: none;
+}
+.leverage-row select:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
+.leverage-hint {
+  margin-top: 5px; font-size: 10px; line-height: 1.5; color: var(--text-faint);
+}
 
 /* -------- 中间区 -------- */
 .center { display: flex; flex-direction: column; gap: var(--s3); min-height: 0; }

@@ -464,6 +464,57 @@
     $('accPnl').textContent = (acc.total_pnl >= 0 ? '+' : '') + money(acc.total_pnl);
     $('accPnl').className = pnlClass(acc.total_pnl);
     $('accFee').textContent = money(acc.total_fee);
+
+    // ---------------- 杠杆 / 负债 / 保证金率 ----------------
+    const lev = Number(acc.leverage || 1);
+    $('accLeverage').textContent = lev + 'x';
+    $('accLeverage').className = lev > 1 ? 'warn' : '';
+    $('accDebt').textContent = Number(acc.debt || 0) > 0.005 ? money(acc.debt) : '0.00';
+    $('accDebt').className = Number(acc.debt || 0) > 0.005 ? 'warn' : '';
+    const margin = acc.margin_ratio;
+    $('accMargin').textContent = margin == null ? '—' : Number(margin).toFixed(2) + '%';
+    $('accMargin').className = margin == null ? ''
+      : (margin < 10 ? 'danger' : (margin < 25 ? 'warn' : ''));
+    $('accInterest').textContent = Number(acc.total_interest || 0).toFixed(4);
+
+    const select = $('leverageSelect');
+    if (select && document.activeElement !== select) {
+      const value = String(lev);
+      if (!Array.from(select.options).some((o) => o.value === value)) {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = value + 'x';
+        select.appendChild(opt);
+      }
+      select.value = value;
+    }
+    $('leverageHint').textContent =
+      `可买额度约 ${money(acc.buying_power)} USDT · 利息 `
+      + (Number(acc.borrow_rate_daily || 0) * 100).toFixed(3) + '%/天 · 维持保证金率 '
+      + (Number(acc.maintenance_ratio || 0) * 100).toFixed(1) + '%';
+    $('formNote').textContent =
+      `手续费：吃单 0.08% · 挂单 0.04%，单笔最小 10 USDT · 当前 ${lev}x`
+      + `（可买约 ${money(acc.buying_power)} USDT）`;
+  }
+
+  async function applyLeverage() {
+    const select = $('leverageSelect');
+    const value = Number(select.value);
+    if (!Number.isFinite(value) || value < 1) return toast('请选择杠杆倍数', 'warn');
+    $('btnLeverage').disabled = true;
+    try {
+      const res = await api('/api/account/leverage', {
+        method: 'POST', body: { leverage: value },
+      });
+      toast(`杠杆已调整为 ${res.leverage}x`);
+      await refreshAll(false);
+    } catch (err) {
+      toast(err.message, 'error');
+      // 失败时把下拉框拨回账户真实值
+      if (S.account) select.value = String(Number(S.account.leverage || 1));
+    } finally {
+      $('btnLeverage').disabled = false;
+    }
   }
 
   function renderPositions() {
@@ -597,7 +648,9 @@
     const price = Number($('orderPrice').value) || (S.quotes[S.symbol] || {}).last || 0;
     if (!price || !S.account) return;
     if (S.side === 'buy') {
-      const budget = S.account.cash * ratio;
+      // 买入预算按「可用现金 × 杠杆」算：加杠杆后 100% 就是满杠杆买入
+      const leverage = Number(S.account.leverage || 1);
+      const budget = S.account.cash * leverage * ratio;
       const qty = budget / price * 0.998;
       $('orderQty').value = Number(qty.toFixed(6));
     } else {
@@ -715,6 +768,10 @@
     });
     $('orderPrice').addEventListener('input', updateAmount);
     $('orderQty').addEventListener('input', updateAmount);
+    $('btnLeverage').addEventListener('click', applyLeverage);
+    $('leverageSelect').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') applyLeverage();
+    });
     $('orderType').addEventListener('change', () => {
       const market = $('orderType').value === 'market';
       $('orderPrice').disabled = market;

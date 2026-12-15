@@ -331,7 +331,7 @@
       box.innerHTML = '<div class="empty">还没有用户</div>';
       return;
     }
-    // 列口径与交易端 /api/account 一致：总资产 = 可用 + 冻结 + 持仓市值。
+    // 列口径与交易端 /api/account 一致：总资产 = 可用 + 冻结 + 持仓市值 - 负债。
     // 只显示「可用」会让有持仓的账户看着像「钱变少了」。
     box.innerHTML = `
       <table>
@@ -339,7 +339,7 @@
           <th>账户</th><th>角色</th><th class="num">总资产</th>
           <th class="num">可用</th><th class="num">冻结</th>
           <th class="num">持仓市值</th><th class="num">累计盈亏</th>
-          <th class="num">手续费</th><th>操作</th>
+          <th class="num">手续费</th><th class="num">杠杆 / 负债</th><th>操作</th>
         </tr></thead>
         <tbody>
         ${rows.map((u) => `
@@ -355,6 +355,10 @@
               <span class="muted"> · ${u.position_count || 0} 个</span></td>
             <td class="num ${pnlClass(u.total_pnl)}">${money(u.total_pnl)}</td>
             <td class="num muted">${money(u.total_fee)}</td>
+            <td class="num" title="累计利息 ${money(u.total_interest)}">
+              ${Number(u.leverage || 1)}x
+              ${Number(u.debt || 0) > 0.005
+                ? `<span class="muted"> · 欠 ${money(u.debt)}</span>` : ''}</td>
             <td>
               <button class="row-btn" data-adjust="${u.id}">注资</button>
               <button class="row-btn danger" data-reset="${u.id}">重置</button>
