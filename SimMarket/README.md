@@ -158,17 +158,17 @@ MAINTENANCE_MARGIN_RATIO(0.005)` 与 `effective_max_leverage()`。
 
 完整说明见 [`docs/LONG_SHORT.md`](../docs/LONG_SHORT.md)。
 
-### 市场情绪
+### 市场情绪（控制台）
 
-交易端左侧「市场」列表下方有紧凑的「市场情绪」卡片，控制台「概览」也展示同样三项：
+只在 **控制台（/admin）顶部**展示独立「市场情绪」面板（三张卡片 + 进度条 + 因子拆解）：
 
 - **涨跌家数**：16 个交易对中上涨 / 下跌 / 平盘的家数（按最新价 vs 昨收基准）
 - **多空持仓比**：全站多头持仓名义价值 ÷ 空头持仓名义价值（按最新价估值，真实持仓）
 - **恐慌贪婪指数（0~100）**：动量 30% + 广度 30% + 波动率 20% + RSI 20%，
   分档：极度恐慌 / 恐慌 / 中性 / 贪婪 / 极度贪婪
 
-数据由 `backend/services/sentiment_service.py` 实时计算，接口 `GET /api/market/sentiment`，
-详见 [`docs/SENTIMENT.md`](../docs/SENTIMENT.md)。
+数据由 `backend/services/sentiment_service.py` 实时计算，接口 `GET /api/market/sentiment`；
+量化平台与交易端不展示情绪面板。详见 [`docs/SENTIMENT.md`](../docs/SENTIMENT.md)。
 老数据库首次启动会自动补列（`leverage / debt / total_interest / last_interest_ts / debt`），
 不用删库。完整方案见 [`docs/LEVERAGE.md`](../docs/LEVERAGE.md)。
 

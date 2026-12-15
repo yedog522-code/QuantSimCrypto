@@ -131,4 +131,4 @@
   - 步进 +60 分钟、跳转 +3 小时、旧接口 step/fast_forward 都推动价格并生成非平线 K 线；
   - 旧接口 fast_forward 非法参数被拒绝；
   - 暂停恢复不双倍跳时；暂停时步进价格不动。
-- SimMarket 全部 **80 个测试通过**；QuantCore 107 个、tools 5 个测试保持通过。
+- SimMarket 全部 **80 个测试通过**；QuantCore 101 个、tools 5 个测试保持通过。
