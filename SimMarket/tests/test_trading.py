@@ -167,6 +167,63 @@ class TradingTest(unittest.TestCase):
         self.assertGreater(stats["orders"], 0)
         self.assertGreater(stats["trades"], 0)
 
+    # ------------------------------------------------------------ 资金口径
+    def _admin_row(self) -> dict:
+        from backend.services import admin_service
+        rows = [u for u in admin_service.list_users() if u["id"] == self.uid]
+        self.assertTrue(rows, "控制台用户列表里应该能看到这个账户")
+        return rows[0]
+
+    def test_11_admin_users_match_account(self) -> None:
+        """控制台「用户与资金」必须和交易端 /api/account 同口径。
+
+        这是回归测试：以前 list_users() 只查 accounts 表，漏了持仓市值，
+        一买币控制台就比交易端少一截，看着像「数据不同步」。
+        """
+        acc = self.trading.get_account(self.uid)
+        row = self._admin_row()
+
+        self.assertAlmostEqual(row["cash"], acc["cash"], places=2)
+        self.assertAlmostEqual(row["frozen_cash"], acc["frozen_cash"], places=2)
+        self.assertAlmostEqual(row["market_value"], acc["market_value"], places=2)
+        self.assertAlmostEqual(row["total_asset"], acc["total_asset"], places=2)
+        self.assertAlmostEqual(row["total_pnl"], acc["total_pnl"], places=2)
+        self.assertEqual(row["position_count"], acc["position_count"])
+
+        # 恒等式：总资产 = 可用 + 冻结 + 持仓市值
+        self.assertAlmostEqual(
+            row["total_asset"],
+            row["cash"] + row["frozen_cash"] + row["market_value"], places=2)
+        # 前面已经买过币，市值必须真的体现出来（否则这条测试形同虚设）
+        self.assertGreater(row["market_value"], 0)
+
+    def test_12_adjust_cash_visible_immediately(self) -> None:
+        """注资之后，控制台立刻就能看到新的余额与总资产。"""
+        from backend.services import admin_service
+        actor = {"id": self.uid, "username": "tester"}
+        before = self._admin_row()
+        admin_service.adjust_cash(actor, self.uid, 1234.5, "测试注资")
+        after = self._admin_row()
+
+        # 只比现金差额：总资产里含持仓市值，行情一动就会变，比它会偶发失败
+        self.assertAlmostEqual(after["cash"] - before["cash"], 1234.5, places=2)
+        self.assertAlmostEqual(
+            after["total_asset"],
+            after["cash"] + after["frozen_cash"] + after["market_value"], places=2)
+
+    def test_13_account_survives_reconnect(self) -> None:
+        """关连接再打开（= 重启服务），资金与持仓必须原样回来。"""
+        acc = self.trading.get_account(self.uid)
+        cash, positions = acc["cash"], acc["position_count"]
+
+        db._CONN.close()
+        db._CONN = None            # 模拟进程退出
+        db.init_db()               # 模拟下次启动
+
+        again = self.trading.get_account(self.uid)
+        self.assertAlmostEqual(again["cash"], cash, places=2)
+        self.assertEqual(again["position_count"], positions)
+
 
 if __name__ == "__main__":
     unittest.main()

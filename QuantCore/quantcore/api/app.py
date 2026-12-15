@@ -17,6 +17,7 @@ from ..engine.backtest import BacktestEngine
 from ..engine.live import LiveEngine
 from ..engine.metrics import compute_metrics
 from ..engine.risk import RiskManager
+from ..engine import state_store
 from ..strategies import (RuleError, create_custom, delete_custom, get_strategy,
                           has_strategy, indicator_catalog, list_strategies,
                           load_custom, operator_catalog, update_custom)
@@ -344,30 +345,56 @@ class App:
         if self.engine:
             return self.engine.state()
         capital = safe_float(self.cfg.get("capital"), 1e5)
-        empty = Portfolio(capital).snapshot()
         clock = self._safe_clock()
         risk = RiskManager(self.cfg.get("risk", {}) or {})
         broker_type = (self.cfg.get("broker", {}) or {}).get("type", "paper")
         broker_info = ({"name": "simmarket", "label": "SimMarket 币交所", "external": True}
                        if broker_type == "simmarket"
                        else {"name": "paper", "label": "本地订单簿撮合", "external": False})
+
+        # 重启后还没开会话时，别凭空造一个「10 万空仓」的账户 ——
+        # 那正是用户看到的「钱被重置了」。有存档就按存档展示上次的账。
+        account = Portfolio(capital)
+        equity: list[dict] = []
+        trade_log: list[dict] = []
+        day_start = capital
+        trading_day = clock.get("trading_day", "")
+        halted = False
+        restored = False
+        loaded = state_store.load_account()
+        if loaded:
+            saved, saved_account = loaded
+            rebuilt = Portfolio.from_state(saved_account)
+            if rebuilt is not None:
+                account = rebuilt
+                capital = rebuilt.initial_capital
+                equity = [p for p in (saved.get("equity") or [])
+                          if isinstance(p, dict)][-1000:]
+                trade_log = [t for t in (saved.get("trade_log") or [])
+                             if isinstance(t, dict)][-500:]
+                day_start = safe_float(saved.get("day_start_asset")) or account.total_asset
+                trading_day = str(saved.get("trading_day") or "") or trading_day
+                halted = bool(saved.get("halted_today"))
+                restored = True
+
+        snapshot = account.snapshot()
         return {
             "running": False,
             "paused": False,
             "mode": "auto",
             "strategy": None,
             "symbols": [],
-            "account": empty,
+            "account": snapshot,
             "quotes": [],
             "pending": [],
             "open_orders": [],
             "orders": [],
-            "equity": [],
+            "equity": equity,
             "scan": [],
             "signals": [],
             "logs": self.logs.all()[-40:],
             "risk": risk.describe(),
-            "performance": compute_metrics([], [], capital,
+            "performance": compute_metrics(equity, trade_log, capital,
                                            cfg_mod.bars_per_year(self.cfg)),
             "data_source": ({"name": self.source.name, "label": self.source.label}
                             if self.source else {}),
@@ -375,13 +402,18 @@ class App:
             "started_at": 0,
             "last_tick": 0,
             "tick_count": 0,
-            "trading_day": clock.get("trading_day", ""),
+            "trading_day": trading_day,
             "market_clock": clock,
-            "day_start_asset": capital,
-            "day_pnl": 0.0,
-            "day_pnl_pct": 0.0,
-            "halted_today": False,
+            "day_start_asset": round(day_start, 2),
+            "day_pnl": round(snapshot["total_asset"] - day_start, 2),
+            "day_pnl_pct": round((snapshot["total_asset"] - day_start) / day_start * 100, 2)
+            if day_start else 0.0,
+            "halted_today": halted,
             "last_error": "",
+            "restored": restored,
+            # 没有运行中的会话时拿不到交易所账户，只能展示本地存档
+            "account_source": "local",
+            "account_synced_at": 0,
         }
 
     # ================================================================ 行情细节

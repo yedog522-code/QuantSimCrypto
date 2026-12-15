@@ -102,6 +102,10 @@ body.admin-page {
 /* 用户表 */
 .admin-table { max-height: 420px; overflow: auto; }
 .admin-table .empty { padding: var(--s6) var(--s4); }
+/* 列变多了（总资产/可用/冻结/市值/盈亏/手续费），窄屏允许横向滚动，
+   别让金额被挤成两行 —— 数字换行最容易看错一位 */
+#userTable table { min-width: 820px; }
+#userTable th, #userTable td { white-space: nowrap; }
 
 @media (max-width: 720px) {
   .admin-main { padding: var(--s3) var(--s2) var(--s5); }

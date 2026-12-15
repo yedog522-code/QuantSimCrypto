@@ -34,6 +34,7 @@ from ..core.portfolio import Portfolio
 from ..data.base import DataSource
 from ..strategies.base import Strategy
 from ..utils import RingLog, floor_step, fmt_price, fmt_qty, now_ts, safe_float
+from . import state_store
 from .metrics import compute_metrics
 from .risk import RiskManager
 
@@ -45,6 +46,10 @@ RECONCILE_INTERVAL = 3
 # 策略说「买」，就应该真的买到，而不是挂在下方便宜价等一整天。
 # 所以下单价取对手价再让 25 个基点，既能立刻成交，又能防住极端滑点。
 AGGRESSIVE_BPS = 25
+# 每跑多少个 tick 落一次盘。按默认 3 秒一个 tick，约半分钟一次。
+# 只在「正常停止」时落盘是不够的：关窗口、任务管理器结束进程都不会走 stop()，
+# 那一次交易就白做了 —— 所以运行中也要定期存档。
+SAVE_EVERY_TICKS = 10
 
 
 class LiveEngine:
@@ -108,9 +113,24 @@ class LiveEngine:
         self._signal_cooldown: dict[str, float] = {}
         self._bars_cache: dict[str, tuple[float, list[Bar]]] = {}
         self._last_error = ""
+        self._ticks_since_save = 0
+
+        # 接入币交所时的账户对账（见 sync_account）
+        self.exchange_account: dict | None = None
+        self.account_source = "local"
+        self._account_synced_at = 0.0
+        self._account_sync_failed = 0
+        self._sync_lock = threading.Lock()
+
+        # 最后一步：把上次的账户接上（见 _restore_state 的说明）
+        self.restored = self._restore_state(capital)
 
     # ================================================================ 生命周期
     def start(self) -> None:
+        # 接入币交所时，先把真实账户拉回来再开始。
+        # 否则第一屏显示的是配置里的初始资金，跟控制台差一大截，
+        # 用户第一眼就以为「钱不对」。
+        self.sync_account(max_age=0)
         with self._lock:
             if self.running:
                 return
@@ -119,8 +139,12 @@ class LiveEngine:
             self.paused = False
             self.clock.refresh(force=True)
             self.started_at = self.clock.now()
-            self.day_start_asset = self.portfolio.total_asset
-            self.trading_day = self.clock.day()
+            today = self.clock.day()
+            # 同一天重启时，当日起始资产要沿用存档里的值，
+            # 否则「当日盈亏」会被重启这一刻抹成 0（看着像今天没赚没亏）。
+            if not (self.restored and self.trading_day == today):
+                self.day_start_asset = self.portfolio.total_asset
+                self.trading_day = today
 
         clock_status = self.clock.status()
         self.logs.info(
@@ -134,6 +158,12 @@ class LiveEngine:
                 f"（虚拟时间 {clock_status.get('virtual_time')}），"
                 f"跨日与当日盈亏会按交易所时间计算"
             )
+        if self.account_source == "exchange":
+            view = self.account_view()
+            self.logs.info(
+                f"账户以币交所为准：总资产 {view['total_asset']:,.2f} USDT"
+                f"（可用 {view['cash']:,.2f} / 冻结 {view.get('frozen_cash', 0):,.2f}"
+                f" / 持仓 {view['market_value']:,.2f}），与控制台同一数据源")
 
         self._thread = threading.Thread(target=self._loop, name="quantcrypto-live",
                                         daemon=True)
@@ -213,8 +243,18 @@ class LiveEngine:
             self.tick_count += 1
             self.last_tick = self.clock.now()
 
+        # 账户对账：接入币交所时，本地账本必须跟着交易所走，
+        # 否则「这里显示的总资产」和「控制台显示的」永远是两个数。
+        # 必须排在「记净值点 / 跨日 / 风控」之前 ——
+        # 那三件事都要用真实的现金和持仓。
+        self.sync_account()
+
+        with self._lock:
             self._roll_day_if_needed()
             self._record_equity()
+
+        # 定期存档（放在锁外：写文件不该占着账本的锁）
+        self._maybe_save()
 
         # ---------- 1.5 推进挂单 + 对账 ----------
         try:
@@ -449,14 +489,28 @@ class LiveEngine:
             order.status = "submitted"
 
     def _book_fill(self, order: Order, qty: float, price: float, fee: float) -> bool:
-        """把一笔成交记进本地账本。回测、模拟、实盘共用同一套 Portfolio。"""
+        """把一笔成交记进本地账本。回测、模拟、实盘共用同一套 Portfolio。
+
+        接入币交所时这里有个坑，必须区分处理：
+        交易所是「成交即改余额」，回执到手时它那边已经扣过钱、加过仓了。
+        如果本地再调一次 portfolio.buy()，等于同一笔钱扣两遍
+        （哪怕下一轮对账会纠正，中间那几秒的持仓和现金都是错的）。
+        所以外部通道只记成交明细，余额与持仓交给 sync_account 对齐。
+        """
         avg_before = 0.0
         pos = self.portfolio.position(order.symbol)
         if pos:
             avg_before = pos.avg_cost
 
+        external = self.supports_account_sync()
         with self._lock:
-            if order.side == "buy":
+            if external:
+                # 账由交易所记；这里只补本地统计口径
+                ok = True
+                pnl = (price - avg_before) * qty - fee if order.side == "sell" else 0.0
+                self.portfolio.trade_count += 1
+                self.portfolio.fill_count += 1
+            elif order.side == "buy":
                 ok = self.portfolio.buy(order.symbol, qty, price, fee,
                                         self.names.get(order.symbol, ""), self.clock.now())
                 pnl = 0.0
@@ -482,6 +536,12 @@ class LiveEngine:
                 f"{fmt_qty(qty)} 个 @ {fmt_price(price)}，费用 {fee:.4f}｜{order.reason}",
                 order_id=order.id,
             )
+            # 外部通道：成交后立刻拉一次真实账户，界面上的持仓/余额马上是对的，
+            # 不用等下一个 tick
+            if external:
+                self.sync_account(max_age=0)
+            # 每笔成交立刻存档：成交是账本唯一真正变化的地方，最值得保住
+            self._save_state()
         else:
             self.logs.error(f"账本更新失败：{side_text(order.side)} "
                             f"{self._label(order.symbol)} {fmt_qty(qty)} 个（资金或持仓不足）")
@@ -648,8 +708,99 @@ class LiveEngine:
         self.logs.info(f"已撤单 #{order.id}（{self._label(order.symbol)}）")
         return {"ok": True}
 
+    # ================================================================ 账户对账
+    def supports_account_sync(self) -> bool:
+        """这个通道的账户能不能从外部拉回来（纸面通道不能）。"""
+        return bool(getattr(self.broker, "external", False)
+                    and callable(getattr(self.broker, "get_account", None)))
+
+    def sync_account(self, max_age: float = 1.0) -> bool:
+        """从交易所拉一次账户，并让本地账本跟着它走。
+
+        为什么必须这么做
+        ----------------
+        量化平台原来自己记一套账（Portfolio），从配置里的初始资金起算，
+        只知道「本进程下过的单」。而控制台看的是交易所账户的账本 ——
+        那个账户还经历过：上一次会话的持仓、别处下的单、管理员注资/重置。
+        两套账各记各的，数字当然对不上，而且会越差越多。
+
+        修法就是「账户以交易所为准」：
+        每次拉 /api/account（控制台用户与资金读的也是这一个接口），
+        用它覆盖本地账本。同一接口、同一公式、同一价格源，
+        两边的总资产就没有第二种可能。
+
+        max_age：缓存多久算新鲜。state() 每次轮询都要拿最新数，
+        但 1.8 秒内重复调用不必重复请求。
+        """
+        if not self.supports_account_sync():
+            return False
+
+        now = time.time()
+        if max_age > 0 and self.exchange_account is not None \
+                and now - self._account_synced_at < max_age:
+            return True
+
+        # 引擎线程和 HTTP 线程可能同时来拉：谁抢到谁拉，另一个直接用上一份。
+        # 用非阻塞锁而不是排队等 —— 页面刷新不该被一次网络请求卡住。
+        if not self._sync_lock.acquire(blocking=False):
+            return self.exchange_account is not None
+        try:
+            now = time.time()
+            if max_age > 0 and self.exchange_account is not None \
+                    and now - self._account_synced_at < max_age:
+                return True
+            try:
+                account = self.broker.get_account()
+            except Exception as exc:
+                self._account_sync_failed += 1
+                # 只在前几次和每 100 次提醒一次，避免行情断开时刷屏
+                if self._account_sync_failed in (1, 10) \
+                        or self._account_sync_failed % 100 == 0:
+                    self.logs.warn(
+                        f"账户对账失败（第 {self._account_sync_failed} 次）：{exc}")
+                return False
+            if not isinstance(account, dict) or account.get("cash") is None:
+                return False
+
+            with self._lock:
+                self.portfolio.apply_account(account)
+                self.exchange_account = account
+                self.account_source = "exchange"
+                self._account_synced_at = now
+                if self._account_sync_failed:
+                    self.logs.info("账户对账已恢复，数字继续以交易所为准")
+                self._account_sync_failed = 0
+            return True
+        finally:
+            self._sync_lock.release()
+
+    def account_view(self) -> dict:
+        """给界面看的账户：有交易所快照就直接用它，没有才用本地账本。
+
+        为什么不自己拿本地账本再算一遍总资产：
+        交易所的市值是「它自己的最新价 × 数量」并已按分取整，
+        本地再算一次会因为价格时点、四舍五入差出几分钱 ——
+        用户看到的就是「两个页面差 3 块钱」，照样算不一致。
+        要一模一样，就用它给的数。
+        """
+        local = self.portfolio.snapshot()
+        ext = self.exchange_account
+        if not ext:
+            return local
+        view = dict(local)                 # 保留 trade_count / fill_count 等本地统计
+        for key in ("cash", "frozen_cash", "market_value", "total_asset",
+                    "initial_capital", "total_pnl", "total_pnl_pct",
+                    "realized_pnl", "total_fee", "position_count", "positions"):
+            if key in ext:
+                view[key] = ext[key]
+        if ext.get("updated_at"):
+            view["updated_at"] = ext["updated_at"]
+        return view
+
     # ================================================================ 状态输出
     def state(self) -> dict:
+        # 先保证账户数字是刚拉的：控制台每 2 秒刷一次，这边也每轮都刷
+        self.sync_account(max_age=1.0)
         with self._lock:
             quotes = [
                 {
@@ -658,7 +809,7 @@ class LiveEngine:
                 }
                 for q in sorted(self.quotes.values(), key=lambda x: x.symbol)
             ]
-            account = self.portfolio.snapshot()
+            account = self.account_view()
             pending = [o.to_dict() for o in self.pending]
             open_orders = [o.to_dict() for o in self.open_orders]
             orders = [o.to_dict() for o in reversed(self.orders[-60:])]
@@ -696,6 +847,11 @@ class LiveEngine:
                 if self.day_start_asset else 0.0,
                 "halted_today": self.halted_today,
                 "last_error": self._last_error,
+                "restored": bool(getattr(self, "restored", False)),
+                # 账户数字的来源：exchange = 直接读币交所（与控制台同源）
+                #                    local    = 本地纸面账本
+                "account_source": self.account_source,
+                "account_synced_at": int(self._account_synced_at),
             }
 
     def _performance(self) -> dict:
@@ -831,25 +987,85 @@ class LiveEngine:
                            f"{self.day_start_asset:,.2f} USDT")
 
     # ================================================================ 持久化
-    def _save_state(self) -> None:
-        """把持仓和净值落盘，重启后能接着看。失败不影响运行。"""
-        import json
-        import os
+    def _restore_state(self, capital: float | None) -> bool:
+        """启动时把上次的账户接回来。返回 True 表示确实恢复了。
 
-        from .. import config as cfg_mod
-        try:
-            os.makedirs(cfg_mod.DATA_DIR, exist_ok=True)
+        为什么必须有这一步
+        ------------------
+        以前只有 _save_state() 写文件，没有任何地方读 —— 等于每天记完账
+        就把账本扔了。重启一次，现金回到 10 万、持仓清零、净值曲线重来，
+        用户看到的就是「钱被重置了」。
+
+        三条保护
+        --------
+        1. 存档坏了 / 缺字段 → 不恢复，当新账户开（Portfolio.from_state 返回 None）
+        2. 本金被改动 → 不恢复。用户把初始资金从 10 万改成 20 万，
+           意思就是要重新开户，拿旧账套新户会算错收益率
+        3. 只补「账」，不补「单」：持仓、现金、净值、成交明细恢复；
+           未成交的挂单不恢复（通道侧的单子重启后已经不可控，
+           强行接回来会出现「账上有单、交易所没单」的对不上）
+        """
+        loaded = state_store.load_account()
+        if not loaded:
+            return False
+        saved, account = loaded
+
+        saved_capital = safe_float(account.get("initial_capital"))
+        if capital is not None and saved_capital > 0 \
+                and abs(float(capital) - saved_capital) > 0.01:
+            self.logs.info(
+                f"初始资金已从 {saved_capital:,.2f} 改为 {float(capital):,.2f}，"
+                f"按新账户开始，不再读取旧存档")
+            return False
+
+        portfolio = Portfolio.from_state(account)
+        if portfolio is None:
+            self.logs.warn("上次的账户存档不可用，本次按新账户开始")
+            return False
+
+        equity = [p for p in (saved.get("equity") or []) if isinstance(p, dict)]
+        trades = [t for t in (saved.get("trade_log") or []) if isinstance(t, dict)]
+        with self._lock:
+            self.portfolio = portfolio
+            self.equity = equity[-5000:]
+            self.trade_log = trades[-2000:]
+            self.day_start_asset = (safe_float(saved.get("day_start_asset"))
+                                    or portfolio.total_asset)
+            self.trading_day = str(saved.get("trading_day") or "") or self.trading_day
+            self.halted_today = bool(saved.get("halted_today"))
+            self._order_seq = int(safe_float(saved.get("order_seq")))
+            self._ticks_since_save = 0
+
+        self.logs.info(
+            f"已恢复上次账户：现金 {portfolio.cash:,.2f} USDT，"
+            f"持仓 {portfolio.position_count} 个，"
+            f"总资产 {portfolio.total_asset:,.2f} USDT")
+        return True
+
+    def _maybe_save(self) -> None:
+        """运行中定期落盘，别等 stop() —— 关窗口不会走 stop()。"""
+        self._ticks_since_save += 1
+        if self._ticks_since_save >= SAVE_EVERY_TICKS:
+            self._save_state()
+
+    def _save_state(self) -> None:
+        """把账户、净值、成交明细落盘。失败不影响运行（state_store 内部吞异常）。"""
+        self._ticks_since_save = 0
+        with self._lock:
             payload = {
                 "saved_at": now_ts(),
                 "mode": self.mode,
                 "strategy": self.strategy.key,
-                "account": self.portfolio.snapshot(),
+                "broker": getattr(self.broker, "name", ""),
+                "account": self.portfolio.to_state(),
                 "equity": self.equity[-1000:],
+                "trade_log": self.trade_log[-500:],
+                "day_start_asset": round(self.day_start_asset, 8),
+                "trading_day": self.trading_day,
+                "halted_today": self.halted_today,
+                "order_seq": self._order_seq,
             }
-            with open(cfg_mod.STATE_PATH, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-        except Exception:
-            pass
+        state_store.save(payload)
 
 
 def side_text(side: str) -> str:

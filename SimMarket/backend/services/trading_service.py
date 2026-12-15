@@ -87,7 +87,7 @@ def get_account(user_id: int) -> dict:
     pos_out = []
     for row in positions:
         last = row["last_price"] or row["avg_cost"]
-        value = last * row["qty"]
+        value = round(last * row["qty"], 2)
         market_value += value
         cost = row["avg_cost"] * row["qty"]
         pos_out.append({
@@ -98,12 +98,17 @@ def get_account(user_id: int) -> dict:
             "frozen_qty": _round_qty(row["frozen_qty"]),
             "avg_cost": round(row["avg_cost"], 8),
             "last": round(last, 8),
-            "market_value": round(value, 2),
+            "market_value": value,
             "pnl": round(value - cost, 2),
             "pnl_pct": round((value / cost - 1) * 100, 2) if cost else 0.0,
         })
 
-    total = account["cash"] + account["frozen_cash"] + market_value
+    # 用「按分取整后的分项」相加，保证界面上 总资产 = 可用 + 冻结 + 市值 严格成立
+    # （直接对未取整的合计 round 会出现 5000669.07 vs 5000669.06 这种 1 分钱差）
+    cash_r = round(account["cash"], 2)
+    frozen_r = round(account["frozen_cash"], 2)
+    market_value = round(market_value, 2)
+    total = round(cash_r + frozen_r + market_value, 2)
     initial = account["initial_capital"] or 1.0
     return {
         "cash": round(account["cash"], 2),

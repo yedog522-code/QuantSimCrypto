@@ -30,6 +30,7 @@
     catalog: { indicators: [], operators: [], max_rules: 8 },
     rules: { entry: [], exit: [] },
     editingKey: '',
+    capitalTouched: false,   // 用户是否手动改过「初始资金」输入框
   };
 
   const $ = (id) => document.getElementById(id);
@@ -393,8 +394,13 @@
     const totalPnl = Number(acc.total_pnl || 0);
 
     $('kpiAsset').textContent = money(acc.total_asset);
+    // 接入币交所时，这里的每个数字都是直接读 /api/account 得来的，
+    // 和控制台「用户与资金」是同一个接口、同一套公式 —— 标一下，免得用户以为还在看本地账本
     $('kpiAssetSub').innerHTML =
-      `<span class="${pnlClass(totalPnl)}">累计 ${pct(acc.total_pnl_pct)}</span>`;
+      `<span class="${pnlClass(totalPnl)}">累计 ${pct(acc.total_pnl_pct)}</span>` +
+      (st.account_source === 'exchange'
+        ? ' <span class="state-badge wait" title="与控制台「用户与资金」同源：总资产 = 可用 + 冻结 + 持仓市值">已同步币交所</span>'
+        : '');
 
     $('kpiDayPnl').textContent = (dayPnl >= 0 ? '+' : '') + money(dayPnl);
     $('kpiDayPnl').className = 'kpi-value ' + pnlClass(dayPnl);
@@ -407,7 +413,21 @@
       `持仓 ${acc.position_count || 0} 个 · 成交 ${acc.fill_count || 0} 笔`;
 
     $('kpiCash').textContent = money(acc.cash);
-    $('kpiFee').textContent = `累计手续费 ${money(acc.total_fee)}`;
+    const frozen = Number(acc.frozen_cash || 0);
+    $('kpiFee').textContent = `累计手续费 ${money(acc.total_fee)}` +
+      (frozen > 0.005 ? ` · 挂单冻结 ${money(frozen)}` : '');
+
+    // 重启后账户是「接上次的」，把本金输入框同步成账户真正的本金。
+    // 不同步的话，用户上次用 5 万跑，重启后输入框回到 10 万，
+    // 一按开始就变成「换了个新账户」，钱看着又没了。
+    // 接入币交所时同理：本金以交易所账户为准。
+    const followsAccount = st.restored || st.account_source === 'exchange';
+    if (followsAccount && !S.capitalTouched && acc.initial_capital) {
+      const input = $('capitalInput');
+      if (input && Number(input.value) !== Number(acc.initial_capital)) {
+        input.value = String(Math.round(Number(acc.initial_capital)));
+      }
+    }
   }
 
   function renderPending(list) {
@@ -1737,6 +1757,11 @@
     $('btnStart').addEventListener('click', handleStart);
     $('btnStop').addEventListener('click', handleStop);
     $('btnPause').addEventListener('click', handlePause);
+
+    // 用户一旦手动改过初始资金，就不再拿存档去覆盖它
+    $('capitalInput').addEventListener('input', () => {
+      S.capitalTouched = true;
+    });
 
     document.querySelectorAll('.chart-tab').forEach((el) => {
       el.addEventListener('click', () => {

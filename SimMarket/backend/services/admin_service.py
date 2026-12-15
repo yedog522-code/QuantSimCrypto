@@ -95,35 +95,86 @@ def stats() -> dict:
 
 
 def list_users() -> list[dict]:
+    """控制台「用户与资金」的数据源。
+
+    口径必须和交易端 /api/account 完全一致
+    --------------------------------------
+    以前这里只查 accounts 表，把「持仓市值」漏掉了。后果是：
+    账户一买币，现金从 10 万掉到 5 万，控制台就显示 5 万，
+    而交易端显示的总资产还是 10 万 —— 同一个人、同一时刻、两个数，
+    看上去就像「控制台数据没同步」。
+
+    所以这里直接复用 trading_service.get_account() 做估值，
+    现金、冻结、市值、总资产、盈亏全部同源，不再各算一套。
+    """
+    from . import trading_service
+
     rows = db.query_all(
         "SELECT u.id, u.username, u.display_name, u.role, u.status, u.created_at,"
-        " a.cash, a.frozen_cash, a.initial_capital, a.total_fee"
+        " a.cash, a.frozen_cash, a.initial_capital, a.realized_pnl, a.total_fee,"
+        " a.updated_at"
         " FROM users u LEFT JOIN accounts a ON a.user_id = u.id ORDER BY u.id ASC")
-    return [{
-        "id": r["id"],
-        "username": r["username"],
-        "display_name": r["display_name"],
-        "role": r["role"],
-        "status": r["status"],
-        "created_at": r["created_at"],
-        "cash": round(r["cash"] or 0, 2),
-        "frozen_cash": round(r["frozen_cash"] or 0, 2),
-        "initial_capital": round(r["initial_capital"] or 0, 2),
-        "total_fee": round(r["total_fee"] or 0, 4),
-    } for r in rows]
+
+    out = []
+    for r in rows:
+        item = {
+            "id": r["id"],
+            "username": r["username"],
+            "display_name": r["display_name"],
+            "role": r["role"],
+            "status": r["status"],
+            "created_at": r["created_at"],
+            # 下面这些先按账户表兜底，后面能算准就用算出来的覆盖
+            "cash": round(r["cash"] or 0, 2),
+            "frozen_cash": round(r["frozen_cash"] or 0, 2),
+            "initial_capital": round(r["initial_capital"] or 0, 2),
+            "realized_pnl": round(r["realized_pnl"] or 0, 2),
+            "total_fee": round(r["total_fee"] or 0, 4),
+            "market_value": 0.0,
+            "total_asset": round((r["cash"] or 0) + (r["frozen_cash"] or 0), 2),
+            "total_pnl": 0.0,
+            "total_pnl_pct": 0.0,
+            "position_count": 0,
+            "updated_at": r["updated_at"] or r["created_at"],
+        }
+        try:
+            acc = trading_service.get_account(r["id"])
+        except ApiError:
+            acc = None            # 账户行缺失时按兜底值展示，不让整张表挂掉
+        if acc:
+            item.update({
+                "cash": acc["cash"],
+                "frozen_cash": acc["frozen_cash"],
+                "market_value": acc["market_value"],
+                "total_asset": acc["total_asset"],
+                "initial_capital": acc["initial_capital"],
+                "total_pnl": acc["total_pnl"],
+                "total_pnl_pct": acc["total_pnl_pct"],
+                "realized_pnl": acc["realized_pnl"],
+                "total_fee": acc["total_fee"],
+                "position_count": acc["position_count"],
+                "updated_at": acc["updated_at"] or item["updated_at"],
+            })
+        out.append(item)
+    return out
 
 
 def adjust_cash(actor: dict, user_id: int, amount: float, remark: str = "") -> dict:
-    """给账户加减资金。用于演示「爆仓后重新充值」这类场景。"""
-    row = db.query_one("SELECT * FROM accounts WHERE user_id = ?", (user_id,))
-    if not row:
-        raise ApiError("账户不存在", 404, "no_account")
+    """给账户加减资金。用于演示「爆仓后重新充值」这类场景。
+
+    余额必须在事务里读：以前是先 query_one 读一次、再开事务写回去，
+    两次点击挨得近就会互相覆盖，控制台看到的数和实际余额对不上。
+    """
     amount = float(amount)
     if abs(amount) < 1e-9:
         raise ApiError("调整金额不能为 0", 400, "bad_amount")
 
     with db.LOCK:
         with db.tx() as conn:
+            row = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
+                               (user_id,)).fetchone()
+            if not row:
+                raise ApiError("账户不存在", 404, "no_account")
             new_cash = row["cash"] + amount
             if new_cash < 0:
                 raise ApiError("调整后可用资金为负，已拒绝", 400, "negative_cash")

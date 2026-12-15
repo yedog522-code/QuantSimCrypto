@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -16,6 +17,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from quantcore import config as cfg_mod  # noqa: E402
 from quantcore.api.app import App  # noqa: E402
 from quantcore.api.server import create_server  # noqa: E402
 
@@ -42,6 +44,12 @@ def test_config() -> dict:
 class ApiSmokeTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        # 冒烟测试会真的开会话、真的落盘。存档路径必须指向临时目录，
+        # 否则会把用户自己的 data/state.json 覆盖掉（那是他的账户）。
+        cls._tmpdir = tempfile.mkdtemp(prefix="qc-smoke-")
+        cls._orig_state_path = cfg_mod.STATE_PATH
+        cfg_mod.STATE_PATH = os.path.join(cls._tmpdir, "state.json")
+
         cls.app = App(test_config())
         cls.server = create_server(cls.app, "127.0.0.1", 0)
         cls.port = cls.server.server_address[1]
@@ -55,6 +63,13 @@ class ApiSmokeTest(unittest.TestCase):
             cls.app.engine.stop("测试结束")
         cls.server.shutdown()
         cls.server.server_close()
+        cfg_mod.STATE_PATH = cls._orig_state_path
+        for name in os.listdir(cls._tmpdir):
+            try:
+                os.unlink(os.path.join(cls._tmpdir, name))
+            except OSError:
+                pass
+        os.rmdir(cls._tmpdir)
 
     # ------------------------------------------------------------ 工具
     def call(self, path: str, payload: dict | None = None, method: str = "GET"):

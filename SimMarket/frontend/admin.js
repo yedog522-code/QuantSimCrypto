@@ -166,20 +166,38 @@
   }
 
   // ============================================================ 拉取
+  // 以前这里是 Promise.all：四个接口里只要有一个抽风，整页都不刷新，
+  // 「用户与资金」就停在旧数字上 —— 看着就是「数据不同步」。
+  // 现在改成 allSettled：谁成功就刷谁，失败只提示，不清空已有数据。
   async function refresh(full) {
+    const results = await Promise.allSettled([
+      api('/api/admin/debug'),
+      api('/api/admin/debug/snapshots?limit=30'),
+      api('/api/admin/stats'),
+      api('/api/admin/users'),
+    ]);
+    const [statusR, snapsR, statsR, usersR] = results;
+
+    if (statusR.status === 'fulfilled') S.data = statusR.value;
+    if (snapsR.status === 'fulfilled') S.snaps = snapsR.value.items || [];
+    if (statsR.status === 'fulfilled') S.stats = statsR.value;
+    if (usersR.status === 'fulfilled') S.users = usersR.value.items || [];
+
+    render();
+    if (full) renderLog();
+
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed && failed.reason && failed.reason.message !== '登录已过期') {
+      toast(failed.reason.message, 'error');
+    }
+  }
+
+  /** 只刷「用户与资金」：注资/重置之后立刻拉一次，不等下一轮轮询。 */
+  async function refreshUsers() {
     try {
-      const [status, snaps, stats, users] = await Promise.all([
-        api('/api/admin/debug'),
-        api('/api/admin/debug/snapshots?limit=30'),
-        api('/api/admin/stats'),
-        api('/api/admin/users'),
-      ]);
-      S.data = status;
-      S.snaps = snaps.items || [];
-      S.stats = stats;
-      S.users = users.items || [];
-      render();
-      if (full) renderLog();
+      const res = await api('/api/admin/users');
+      S.users = res.items || [];
+      renderUsers();
     } catch (err) {
       if (err.message !== '登录已过期') toast(err.message, 'error');
     }
@@ -188,23 +206,25 @@
   // ============================================================ 渲染
   function render() {
     const d = S.data;
-    if (!d) return;
-    const c = d.clock || {};
-    const e = d.engine || {};
-    const paused = !!e.paused;
+    if (d) {
+      const c = d.clock || {};
+      const e = d.engine || {};
+      const paused = !!e.paused;
 
-    $('headline').textContent =
-      `模拟时间 ${c.virtual_time || '—'} · ${paused ? '行情已暂停' : (c.speed_label || '实时')}`
-      + ` · tick ${e.ticks || 0}`;
+      $('headline').textContent =
+        `模拟时间 ${c.virtual_time || '—'} · ${paused ? '行情已暂停' : (c.speed_label || '实时')}`
+        + ` · tick ${e.ticks || 0}`;
 
-    const pill = $('clockPill');
-    pill.classList.toggle('accelerated', !!c.accelerated && !paused);
-    $('clockText').textContent = paused ? '已暂停' : (c.speed_label || '实时');
-    $('clockTime').textContent = c.virtual_time || '—';
+      const pill = $('clockPill');
+      pill.classList.toggle('accelerated', !!c.accelerated && !paused);
+      $('clockText').textContent = paused ? '已暂停' : (c.speed_label || '实时');
+      $('clockTime').textContent = c.virtual_time || '—';
 
-    renderOverview();
-    renderDebug(d, c, e, paused);
-    renderSnapshots();
+      renderOverview();
+      renderDebug(d, c, e, paused);
+      renderSnapshots();
+    }
+    // 用户与资金独立渲染：调试台接口抽风也不该拖住资金表
     renderUsers();
   }
 
@@ -311,11 +331,15 @@
       box.innerHTML = '<div class="empty">还没有用户</div>';
       return;
     }
+    // 列口径与交易端 /api/account 一致：总资产 = 可用 + 冻结 + 持仓市值。
+    // 只显示「可用」会让有持仓的账户看着像「钱变少了」。
     box.innerHTML = `
       <table>
         <thead><tr>
-          <th>账户</th><th>角色</th><th class="num">可用</th>
-          <th class="num">冻结</th><th class="num">本金</th><th class="num">手续费</th><th>操作</th>
+          <th>账户</th><th>角色</th><th class="num">总资产</th>
+          <th class="num">可用</th><th class="num">冻结</th>
+          <th class="num">持仓市值</th><th class="num">累计盈亏</th>
+          <th class="num">手续费</th><th>操作</th>
         </tr></thead>
         <tbody>
         ${rows.map((u) => `
@@ -323,9 +347,13 @@
             <td>${esc(u.display_name || u.username)}
               <span class="muted"> · ${esc(u.username)}</span></td>
             <td class="muted">${u.role === 'admin' ? '管理员' : '交易员'}</td>
+            <td class="num" title="本金 ${money(u.initial_capital)}">
+              <b>${money(u.total_asset)}</b></td>
             <td class="num">${money(u.cash)}</td>
             <td class="num muted">${money(u.frozen_cash)}</td>
-            <td class="num muted">${money(u.initial_capital)}</td>
+            <td class="num">${money(u.market_value)}
+              <span class="muted"> · ${u.position_count || 0} 个</span></td>
+            <td class="num ${pnlClass(u.total_pnl)}">${money(u.total_pnl)}</td>
             <td class="num muted">${money(u.total_fee)}</td>
             <td>
               <button class="row-btn" data-adjust="${u.id}">注资</button>
@@ -466,7 +494,7 @@
       });
       toast('资金已调整');
       pushLog(`注资 ${money(amount)} → 账户 #${userId}`);
-      refresh(false);
+      await refreshUsers();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -480,6 +508,7 @@
       });
       toast('账户已重置');
       pushLog(`重置账户 #${userId}`);
+      await refreshUsers();
       refresh(false);
     } catch (err) {
       toast(err.message, 'error');

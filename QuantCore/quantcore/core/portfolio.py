@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from ..utils import safe_float
 from .models import Position
 
 
@@ -18,6 +19,10 @@ class Portfolio:
     def __init__(self, cash: float = 100_000.0):
         self.initial_capital = float(cash)
         self.cash = float(cash)
+        # 挂单冻结的现金。本地纸面通道不需要它（下单不冻结），
+        # 但接入币交所后交易所会冻结，口径必须跟着算进总资产，
+        # 否则「量化平台的总资产」会比「控制台的总资产」少一笔冻结。
+        self.frozen_cash = 0.0
         self.positions: dict[str, Position] = {}
         self.realized_pnl = 0.0     # 已实现盈亏（已扣手续费）
         self.total_fee = 0.0
@@ -47,7 +52,9 @@ class Portfolio:
 
     @property
     def total_asset(self) -> float:
-        return self.cash + self.market_value
+        # 口径与 SimMarket 的 /api/account 一致：可用 + 冻结 + 持仓市值。
+        # 少了 frozen_cash，接入币交所后两边会差一笔挂单冻结资金。
+        return self.cash + self.frozen_cash + self.market_value
 
     @property
     def position_count(self) -> int:
@@ -111,6 +118,141 @@ class Portfolio:
             self.positions.pop(symbol, None)
         return True
 
+    # ------------------------------------------------------------ 对账
+    def apply_account(self, account: dict) -> bool:
+        """用交易所的账户快照覆盖本地账本。接入币交所时专用。
+
+        为什么是「覆盖」而不是「合并」
+        ------------------------------
+        本地账本只知道自己下过的单。交易所那边可能还有：
+        别的程序/手动交易下的单、管理员在控制台做的注资与重置、
+        上一次会话留下的持仓。两边一合并，只会算出第三个数字。
+
+        所以规则很简单：**账户以交易所为准**。
+        本地账本只负责「策略要下单时该用多少钱」，不再自己记账算钱。
+        策略的成交统计（trade_count / fill_count）保留本地口径，
+        那是「这次跑了多少」的指标，不是余额。
+        """
+        if not isinstance(account, dict):
+            return False
+        raw_cash = account.get("cash")
+        if raw_cash is None:
+            return False
+        cash = safe_float(raw_cash, float("nan"))
+        if cash != cash:                 # NaN = 解析失败
+            return False
+
+        self.cash = cash
+        self.frozen_cash = max(0.0, safe_float(account.get("frozen_cash")))
+        initial = safe_float(account.get("initial_capital"))
+        if initial > 0:
+            self.initial_capital = initial
+        if account.get("realized_pnl") is not None:
+            self.realized_pnl = safe_float(account.get("realized_pnl"))
+        if account.get("total_fee") is not None:
+            self.total_fee = safe_float(account.get("total_fee"))
+
+        merged: dict[str, Position] = {}
+        for item in account.get("positions") or []:
+            if not isinstance(item, dict):
+                continue
+            symbol = str(item.get("symbol") or "").strip()
+            qty = safe_float(item.get("qty"))
+            if not symbol or qty <= 0:
+                continue
+            old = self.positions.get(symbol)
+            avg_cost = safe_float(item.get("avg_cost"))
+            last = safe_float(item.get("last")) or avg_cost
+            # 交易所不给 peak（它不管移动止损），沿用本地记过的最高价，
+            # 否则每次对账都会把「持仓期最高价」冲掉，移动止损就失效了
+            peak = max(safe_float(item.get("peak")), last, avg_cost,
+                       old.peak if old else 0.0)
+            merged[symbol] = Position(
+                symbol=symbol,
+                name=str(item.get("name") or (old.name if old else "")),
+                qty=qty,
+                avg_cost=avg_cost,
+                last=last,
+                peak=peak,
+                opened_at=int(safe_float(item.get("opened_at")))
+                or (old.opened_at if old else 0),
+            )
+        # 交易所已经没有的币，本地也必须清掉（否则持仓数对不上）
+        self.positions = merged
+        return True
+
+    # ------------------------------------------------------------ 存档 / 恢复
+    def to_state(self) -> dict:
+        """压成可落盘的字典。
+
+        注意用「原始精度」而不是 snapshot() 里的两位小数：
+        存档是要被恢复回去继续算账的，四舍五入到分会让对账慢慢跑偏。
+        """
+        return {
+            "initial_capital": round(self.initial_capital, 8),
+            "cash": round(self.cash, 8),
+            "frozen_cash": round(self.frozen_cash, 8),
+            "realized_pnl": round(self.realized_pnl, 8),
+            "total_fee": round(self.total_fee, 8),
+            "trade_count": int(self.trade_count),
+            "fill_count": int(self.fill_count),
+            "positions": [{
+                "symbol": p.symbol,
+                "name": p.name,
+                "qty": p.qty,
+                "avg_cost": p.avg_cost,
+                "last": p.last,
+                "peak": p.peak,
+                "opened_at": int(p.opened_at or 0),
+            } for p in self.positions.values() if p.qty > 0],
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "Portfolio | None":
+        """按存档重建账户；存档不可用（缺字段 / 金额离谱）时返回 None。
+
+        返回 None 是刻意设计：调用方拿到 None 就当新账户开，
+        而不是带着一份可疑的现金余额去下单。
+        """
+        if not isinstance(state, dict):
+            return None
+        initial = safe_float(state.get("initial_capital"))
+        raw_cash = state.get("cash")
+        if initial <= 0 or raw_cash is None:
+            return None
+        cash = safe_float(raw_cash, float("nan"))
+        if cash != cash or cash < -1e-6:        # NaN = 解析失败，别把余额读成 0
+            return None
+
+        pf = cls(initial)
+        pf.cash = cash
+        pf.frozen_cash = max(0.0, safe_float(state.get("frozen_cash")))
+        pf.realized_pnl = safe_float(state.get("realized_pnl"))
+        pf.total_fee = safe_float(state.get("total_fee"))
+        pf.trade_count = int(safe_float(state.get("trade_count")))
+        pf.fill_count = int(safe_float(state.get("fill_count")))
+
+        for item in state.get("positions") or []:
+            if not isinstance(item, dict):
+                continue
+            symbol = str(item.get("symbol") or "").strip()
+            qty = safe_float(item.get("qty"))
+            if not symbol or qty <= 0:
+                continue
+            avg_cost = safe_float(item.get("avg_cost"))
+            last = safe_float(item.get("last")) or avg_cost
+            peak = max(safe_float(item.get("peak")), last, avg_cost)
+            pf.positions[symbol] = Position(
+                symbol=symbol,
+                name=str(item.get("name") or ""),
+                qty=qty,
+                avg_cost=avg_cost,
+                last=last,
+                peak=peak,
+                opened_at=int(safe_float(item.get("opened_at"))),
+            )
+        return pf
+
     # ------------------------------------------------------------ 输出
     def snapshot(self) -> dict:
         positions = [p.to_dict() for p in self.positions.values() if p.qty > 0]
@@ -119,6 +261,7 @@ class Portfolio:
         total_pnl = total - self.initial_capital
         return {
             "cash": round(self.cash, 2),
+            "frozen_cash": round(self.frozen_cash, 2),
             "market_value": round(self.market_value, 2),
             "total_asset": round(total, 2),
             "initial_capital": round(self.initial_capital, 2),
