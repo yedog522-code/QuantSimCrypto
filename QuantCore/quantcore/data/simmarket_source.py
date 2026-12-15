@@ -169,6 +169,12 @@ class SimMarketSource(DataSource):
     def fast_forward(self, count=24) -> dict:
         return self._clock_action("fast_forward", count=int(safe_float(count, 24)))
 
+    def sentiment(self) -> dict:
+        """交易所全站市场情绪：涨跌家数 / 多空持仓比 / 恐慌贪婪指数（真实数据）。"""
+        resp = self.client.get("/api/market/sentiment")
+        info = resp.get("sentiment") if isinstance(resp, dict) else None
+        return dict(info) if isinstance(info, dict) else dict(resp)
+
     # ------------------------------------------------------------ 健康
     def health(self) -> dict:
         try:

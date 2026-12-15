@@ -687,6 +687,56 @@ html, body { height: 100%; }
 .tab-pane { display: none; }
 .tab-pane.active { display: block; }
 
+/* -------- 市场情绪面板 -------- */
+.sent-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--s3); padding: var(--s4) var(--s4) var(--s3);
+}
+.sent-card {
+  background: var(--surface-2); border: 1px solid var(--border-soft);
+  border-radius: var(--r-lg); padding: var(--s3) var(--s4);
+  display: flex; flex-direction: column; gap: var(--s2);
+}
+.sent-card-head {
+  display: flex; align-items: baseline; justify-content: space-between;
+  font-size: 12px; font-weight: 600; color: var(--text-dim);
+}
+.sent-card-head em { font-style: normal; font-size: 10.5px; font-weight: 400; color: var(--text-faint); }
+.sent-big {
+  display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap;
+  font-size: 13px; color: var(--text-faint);
+}
+.sent-big b { font-size: 26px; line-height: 1.1; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--text); }
+.sent-big b.up { color: var(--up); }
+.sent-big b.down { color: var(--down); }
+.sent-big b.flat { color: var(--text-dim); }
+.sent-big b.sent-fg.greed { color: var(--up); }
+.sent-big b.sent-fg.fear { color: var(--down); }
+.sent-big b.sent-fg.neutral { color: var(--warn); }
+.sent-label {
+  padding: 1px 8px; border-radius: var(--r-pill); font-size: 11px; font-weight: 600;
+}
+.sent-label.greed { background: var(--up-soft); color: var(--up); }
+.sent-label.fear { background: var(--down-soft); color: var(--down); }
+.sent-label.neutral { background: var(--warn-soft); color: var(--warn); }
+.sent-meter {
+  height: 7px; border-radius: 4px; background: var(--surface-3);
+  overflow: hidden; display: flex; gap: 1px;
+}
+.sent-meter i { display: block; height: 100%; width: 0; border-radius: 4px; transition: width var(--dur-fast) var(--ease); }
+.sent-meter i.up, .sent-meter i.greed { background: var(--up); }
+.sent-meter i.down, .sent-meter i.fear { background: var(--down); }
+.sent-meter i.neutral { background: var(--warn); }
+.sent-meter i.long { background: var(--up); }
+.sent-meter i.short { background: var(--warn); }
+.sent-detail { font-size: 11px; color: var(--text-faint); line-height: 1.6; }
+.sent-foot {
+  padding: 0 var(--s4) var(--s3); font-size: 10.5px; color: var(--text-faint);
+}
+@media (max-width: 900px) {
+  .sent-grid { grid-template-columns: 1fr; }
+}
+
 /* -------- 表格 -------- */
 table { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); line-height: var(--lh-tight); }
 thead th {

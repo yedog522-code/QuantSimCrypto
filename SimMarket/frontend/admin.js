@@ -11,6 +11,7 @@
     token: localStorage.getItem('simmarket_token') || '',
     user: null,
     data: null,          // /api/admin/debug 的状态
+    sentiment: null,     // /api/market/sentiment 的市场情绪快照
     snaps: [],           // 资产快照
     stats: null,         // 全局统计
     users: [],
@@ -175,13 +176,15 @@
       api('/api/admin/debug/snapshots?limit=30'),
       api('/api/admin/stats'),
       api('/api/admin/users'),
+      api('/api/market/sentiment'),
     ]);
-    const [statusR, snapsR, statsR, usersR] = results;
+    const [statusR, snapsR, statsR, usersR, sentR] = results;
 
     if (statusR.status === 'fulfilled') S.data = statusR.value;
     if (snapsR.status === 'fulfilled') S.snaps = snapsR.value.items || [];
     if (statsR.status === 'fulfilled') S.stats = statsR.value;
     if (usersR.status === 'fulfilled') S.users = usersR.value.items || [];
+    if (sentR.status === 'fulfilled') S.sentiment = sentR.value.sentiment || null;
 
     render();
     if (full) renderLog();
@@ -230,6 +233,13 @@
 
   function renderOverview() {
     const st = S.stats || {};
+    const s = S.sentiment || {};
+    const ad = s.advance_decline || {};
+    const ls = s.long_short || {};
+    const fg = s.fear_greed || {};
+    const ratioText = ls.ratio != null
+      ? Number(ls.ratio).toFixed(2) + ' : 1'
+      : (Number(ls.long_value || 0) > 0 ? '仅多头' : (Number(ls.short_value || 0) > 0 ? '仅空头' : '—'));
     $('ovStats').innerHTML = [
       ['用户', st.users || 0, '个账户'],
       ['委托', st.orders || 0, '挂单中 ' + (st.open_orders || 0)],
@@ -237,9 +247,14 @@
       ['成交额', money(st.turnover || 0), 'USDT'],
       ['手续费', money(st.fee || 0), 'USDT'],
       ['资产快照', (S.data.counters || {}).snapshots || 0, '条'],
-    ].map(([k, v, s]) => `
+      ['涨跌家数', `${ad.up || 0}↑ / ${ad.down || 0}↓`, '平盘 ' + (ad.flat || 0)],
+      ['多空持仓比', ratioText,
+        ls.long_pct != null ? `多 ${ls.long_pct}% · 空 ${ls.short_pct}%` : '暂无持仓'],
+      ['恐慌贪婪指数', fg.index != null ? `${fg.index} · ${fg.label}` : '—',
+        '0 恐慌 ~ 100 贪婪'],
+    ].map(([k, v, s2]) => `
       <div class="dbg-stat">
-        <span>${esc(k)}</span><b>${esc(v)}</b><i>${esc(s)}</i>
+        <span>${esc(k)}</span><b>${esc(v)}</b><i>${esc(s2)}</i>
       </div>`).join('');
   }
 

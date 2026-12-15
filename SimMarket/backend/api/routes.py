@@ -11,7 +11,7 @@ from __future__ import annotations
 from ..errors import ApiError
 from ..runtime import RT, require_clock, require_market
 from ..services import (account_service, admin_service, debug_service,
-                        market_service, trading_service)
+                        market_service, sentiment_service, trading_service)
 from .router import Request, Router
 
 router = Router()
@@ -93,6 +93,12 @@ def depth(req: Request):
 @router.get("/api/market/overview", auth=False)
 def overview(req: Request):
     return market_service.overview(require_market())
+
+
+@router.get("/api/market/sentiment", auth=False)
+def market_sentiment(req: Request):
+    """市场情绪：涨跌家数、多空持仓比、恐慌贪婪指数（全部实时计算）。"""
+    return {"ok": True, "sentiment": sentiment_service.compute(require_market())}
 
 
 @router.get("/api/market/config", auth=False)
