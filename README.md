@@ -80,6 +80,7 @@ QuantSimCrypto/
 ├── 一键启动.bat              菜单式启动脚本
 ├── docs/LEVERAGE.md          加杠杆（保证金）实现方案与接入说明
 ├── docs/LONG_SHORT.md        做多做空（双向持仓）实现说明
+├── docs/TIME_ACCELERATION.md 时间加速行情波动修复说明
 ├── QuantCore/                量化平台（详见其 README）
 │   ├── quantcore/            内核 / 数据 / 通道 / 策略 / 引擎 / 接口
 │   ├── frontend/             网页界面（纯原生）
