@@ -98,7 +98,7 @@ python run.py
 | 项目 | 规则 |
 |------|------|
 | 交易时间 | 7×24，没有收盘 |
-| 交易方向 | 只能做多（现货），不支持做空 |
+| 交易方向 | 支持做多 / 做空（双向持仓，同一交易对多空互斥） |
 | 最小下单 | 10 USDT |
 | 手续费（吃单） | 0.08% |
 | 手续费（挂单） | 0.04% |
@@ -137,6 +137,26 @@ python run.py
 
 配置常量在 `backend/config.py`：`MAX_LEVERAGE(100) / BORROW_RATE_DAILY(0.0005) /
 MAINTENANCE_MARGIN_RATIO(0.005)` 与 `effective_max_leverage()`。
+
+### 做多做空（双向持仓）
+
+交易端右侧先选 **做多 / 做空**，再点买入 / 卖出：
+
+| 方向 | 操作 | 说明 |
+|------|------|------|
+| 做多 | 买入 / 卖出 | 买入开多、卖出平多 |
+| 做空 | 卖出 / 买入 | 卖出开空（卖出借来的币）、买入平空（买回还币） |
+
+- 持仓数量带符号：正数多头、负数空头；持仓表会显示「方向」列与多/空头市值
+- 同一交易对不能同时持有多空：持多要先平多才能开空，持空要先平空才能开多
+- 开空同样按 `名义/杠杆 + 手续费` 校验保证金，不产生 USDT 负债；平空用现金买回，
+  按 `(开空均价 − 买回价) × 数量 − 手续费` 结算盈亏
+- 强平线按**总敞口**算：`权益 < (多头市值 + 空头市值) × 维持保证金率`，
+  多头市价卖出、空头市价买回；极端穿仓差额转为负债
+- 接口：`POST /api/orders` 新增 `direction`（`long` 默认 / `short`），
+  不传时按现有持仓推断，旧调用兼容
+
+完整说明见 [`docs/LONG_SHORT.md`](../docs/LONG_SHORT.md)。
 老数据库首次启动会自动补列（`leverage / debt / total_interest / last_interest_ts / debt`），
 不用删库。完整方案见 [`docs/LEVERAGE.md`](../docs/LEVERAGE.md)。
 
@@ -310,7 +330,7 @@ SQLite 单文件：`data/simmarket.db`。表结构见 `backend/schema.sql`。
 |------|------|------|
 | GET | `/api/account` | 账户 + 持仓（含 `leverage / debt / total_interest / margin_ratio / buying_power`） |
 | POST | `/api/account/leverage` | 设置账户杠杆 `{leverage}`（1 ~ 100，受维持保证金率约束） |
-| POST | `/api/orders` | 下单 `{symbol, side, type, price, qty}` |
+| POST | `/api/orders` | 下单 `{symbol, side, direction, type, price, qty}`（direction: long/short） |
 | POST | `/api/orders/cancel` | 撤单 `{id}` |
 | GET | `/api/orders?limit=` | 委托列表 |
 | GET | `/api/orders/open` | 当前挂单 |
