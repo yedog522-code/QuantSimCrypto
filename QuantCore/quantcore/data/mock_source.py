@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import math
 import random
+import threading
 import time
 from datetime import datetime, timezone
 
 from ..core.models import Bar, Quote
-from ..utils import ts_to_day
+from ..utils import safe_float, safe_int, ts_to_day
 from .base import DataSource
 
 # (交易对, 中文名, 板块, 参考价, 单根 1h 波动率)
@@ -65,13 +66,15 @@ class MockSource(DataSource):
         真实行情里一根 1h 要等一小时，学习时没法验证策略。所以这里做加速回放：
         默认每 6 秒走完一根，几分钟就能看到均线交叉、突破这类事件真的发生。
         """
+        self._lock = threading.RLock()
         self._rng = random.Random(seed)
         self._bars: dict[str, list[Bar]] = {}
         self._meta: dict[str, dict] = {}
-        self.bar_seconds = max(1.0, float(bar_seconds))
-        self.history_bars = max(120, int(history_bars))
-        self.timeframe_seconds = max(60, int(timeframe_seconds))
-        self.spread_bps = max(0.0, float(spread_bps))
+        # 配置可能来自手改的 JSON，统一做类型/范围兜底
+        self.bar_seconds = max(1.0, safe_float(bar_seconds, 6.0))
+        self.history_bars = max(120, safe_int(history_bars, 1800))
+        self.timeframe_seconds = max(60, safe_int(timeframe_seconds, BAR_SECONDS))
+        self.spread_bps = max(0.0, safe_float(spread_bps, 2.0))
         self._last_tick = 0.0
         self._last_bar_at = time.time()
         self._build()
@@ -164,6 +167,10 @@ class MockSource(DataSource):
           1) 盘中微调：每次轮询让价格小幅抖动，模拟盘口跳动；
           2) K 线推进：每 bar_seconds 秒生成一根新 K 线。
         """
+        with self._lock:
+            self._advance_locked()
+
+    def _advance_locked(self) -> None:
         now = time.time()
 
         if now - self._last_tick >= 0.8:
@@ -221,54 +228,57 @@ class MockSource(DataSource):
 
     # ------------------------------------------------------------ 接口实现
     def list_symbols(self) -> list[dict]:
-        return [
-            {
-                "symbol": m["symbol"],
-                "name": m["name"],
-                "base": m["base"],
-                "quote": m["quote"],
-                "sector": m["sector"],
-                "industry": m["sector"],
-            }
-            for m in self._meta.values()
-        ]
+        with self._lock:
+            return [
+                {
+                    "symbol": m["symbol"],
+                    "name": m["name"],
+                    "base": m["base"],
+                    "quote": m["quote"],
+                    "sector": m["sector"],
+                    "industry": m["sector"],
+                }
+                for m in self._meta.values()
+            ]
 
     def get_quotes(self, symbols: list[str] | None = None) -> dict[str, Quote]:
-        self._advance()
-        wanted = set(symbols) if symbols else None
-        half = self.spread_bps / 2 / 10000.0
-        out: dict[str, Quote] = {}
-        for symbol, bars in self._bars.items():
-            if wanted is not None and symbol not in wanted:
-                continue
-            if not bars:
-                continue
-            last_bar = bars[-1]
-            prev = bars[-2].close if len(bars) > 1 else last_bar.open
-            out[symbol] = Quote(
-                symbol=symbol,
-                name=self._meta[symbol]["name"],
-                last=last_bar.close,
-                prev_close=prev,
-                open=last_bar.open,
-                high=last_bar.high,
-                low=last_bar.low,
-                volume=last_bar.volume,
-                bid=self._round_price(last_bar.close * (1 - half)),
-                ask=self._round_price(last_bar.close * (1 + half)),
-                ts=last_bar.ts,
-            )
-        return out
+        with self._lock:
+            self._advance_locked()
+            wanted = set(symbols) if symbols else None
+            half = self.spread_bps / 2 / 10000.0
+            out: dict[str, Quote] = {}
+            for symbol, bars in self._bars.items():
+                if wanted is not None and symbol not in wanted:
+                    continue
+                if not bars:
+                    continue
+                last_bar = bars[-1]
+                prev = bars[-2].close if len(bars) > 1 else last_bar.open
+                out[symbol] = Quote(
+                    symbol=symbol,
+                    name=self._meta[symbol]["name"],
+                    last=last_bar.close,
+                    prev_close=prev,
+                    open=last_bar.open,
+                    high=last_bar.high,
+                    low=last_bar.low,
+                    volume=last_bar.volume,
+                    bid=self._round_price(last_bar.close * (1 - half)),
+                    ask=self._round_price(last_bar.close * (1 + half)),
+                    ts=last_bar.ts,
+                )
+            return out
 
     def get_bars(self, symbol: str, limit: int = 500) -> list[Bar]:
-        self._advance()
-        bars = self._bars.get(symbol) or []
-        limit = max(1, int(limit))
-        return [
-            Bar(ts=b.ts, open=b.open, high=b.high, low=b.low,
-                close=b.close, volume=b.volume)
-            for b in bars[-limit:]
-        ]
+        with self._lock:
+            self._advance_locked()
+            bars = self._bars.get(symbol) or []
+            limit = max(1, int(limit))
+            return [
+                Bar(ts=b.ts, open=b.open, high=b.high, low=b.low,
+                    close=b.close, volume=b.volume)
+                for b in bars[-limit:]
+            ]
 
     def is_live(self) -> bool:
         return True
@@ -280,11 +290,12 @@ class MockSource(DataSource):
         这样引擎的跨日、当日熔断、净值时间轴都跟着回放走，
         不会出现「行情已经跑了几十天、账本还停在今天」的错位。
         """
-        self._advance()
-        last_ts = 0
-        for bars in self._bars.values():
-            if bars:
-                last_ts = max(last_ts, bars[-1].ts)
+        with self._lock:
+            self._advance_locked()
+            last_ts = 0
+            for bars in self._bars.values():
+                if bars:
+                    last_ts = max(last_ts, bars[-1].ts)
         if not last_ts:
             last_ts = int(time.time())
 

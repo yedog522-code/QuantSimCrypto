@@ -37,6 +37,8 @@ class Strategy(ABC):
 
     def __init__(self, params: dict | None = None):
         self.params = self._merge_params(params or {})
+        # 指标序列缓存（见 _memo）。实例创建时初始化，避免每次调用都查 __dict__
+        self._memo_cache: dict = {}
 
     # ------------------------------------------------------------ 参数
     def _merge_params(self, params: dict) -> dict:
@@ -128,7 +130,7 @@ class Strategy(ABC):
         """
         if not bars:
             return builder()
-        cache = self.__dict__.setdefault("_memo_cache", {})
+        cache = self._memo_cache
         key = (symbol, id(bars), len(bars), bars[0].ts, bars[-1].ts,
                bars[-1].close, tag)
         hit = cache.get(key)
@@ -155,3 +157,24 @@ class Strategy(ABC):
             strategy=strategy_key,
             price=price,
         )
+
+
+def classify_signal(signal: Signal | None, position: dict | None) -> str | None:
+    """按当前持仓方向判断信号属于哪类动作；不合法/无需处理时返回 None。
+
+    返回 buy（开多）/ sell（平多）/ short（开空）/ cover（平空）。
+    回测与实盘共用这一条规则，避免两边对同一信号的判断不一致。
+    """
+    if not signal:
+        return None
+    action = (signal.action or "").lower()
+    direction = position.get("direction") if position else None
+    if action == "sell" and direction == "long":
+        return "sell"
+    if action == "cover" and direction == "short":
+        return "cover"
+    if action == "buy" and not position:
+        return "buy"
+    if action == "short" and not position:
+        return "short"
+    return None

@@ -55,7 +55,71 @@ class RiskManager:
             "min_notional": self.min_notional,
         }
 
-    # ------------------------------------------------------------ 买入
+    # ------------------------------------------------------------ 买入 / 做空
+    def _plan_entry(self, portfolio: Portfolio, signal: Signal, price: float,
+                    direction: str) -> tuple[float, str]:
+        """开仓数量计算（plan_buy / plan_short 共用）。
+
+        杠杆只放大「可用购买力」和名义仓位上限，风控比例本身不变：
+        单币上限 = 总资产 × max_position_pct × 杠杆，
+        单笔上限 = 总资产 × max_order_pct × 杠杆；
+        开多按可用现金、开空按可用保证金计算购买力，并保留现金底线。
+        """
+        price = safe_float(price)
+        if price <= 0:
+            return 0.0, "没有可用价格"
+        symbol = signal.symbol
+        total = portfolio.total_asset
+        if total <= 0:
+            return 0.0, "账户无资产"
+
+        is_short = direction == "short"
+        leverage = max(1.0, float(getattr(portfolio, "leverage", 1.0) or 1.0))
+        lev_tag = f"×{leverage:g}x" if leverage > 1.0 else ""
+
+        # 1) 持仓方向冲突与持仓数量上限（已有持仓的币种不算新增名额）
+        existing = portfolio.position(symbol)
+        if is_short and existing and existing.qty > 1e-12:
+            return 0.0, "当前持有多头仓位，请先平多再做空"
+        if not is_short and existing and existing.qty < -1e-12:
+            return 0.0, "当前持有空头仓位，请先平空再做多"
+        if not existing and portfolio.position_count >= self.max_positions:
+            return 0.0, f"已持有 {portfolio.position_count} 个币种，达到上限 {self.max_positions}"
+
+        # 2) 单币市值上限（杠杆倍数放大名义仓位上限）
+        cap_by_position = total * self.max_position_pct * leverage
+        same_side = bool(existing) and (existing.qty < 0 if is_short else existing.qty > 0)
+        held_value = abs(existing.market_value) if same_side else 0.0
+        room_by_position = cap_by_position - held_value
+        side_label = "空头仓位" if is_short else "仓位"
+        if room_by_position <= self.min_notional:
+            return 0.0, (f"该币{side_label}已达上限（占总资产 {self.max_position_pct*100:.0f}%"
+                         f"{lev_tag}）")
+
+        # 3) 单笔委托上限
+        cap_by_order = total * self.max_order_pct * leverage
+
+        # 4) 可用购买力（保留最低现金；杠杆放大可开名义仓位）
+        cash_floor = total * self.min_cash_pct
+        if is_short:
+            buying_power = max(0.0, portfolio.available_margin() - cash_floor) * leverage
+            if buying_power <= self.min_notional:
+                return 0.0, "可用保证金不足（需保留最低现金比例）"
+        else:
+            buying_power = max(0.0, portfolio.cash - cash_floor) * leverage
+            if buying_power <= self.min_notional:
+                return 0.0, "可用现金不足（需保留最低现金比例）"
+
+        budget = min(cap_by_order, room_by_position, buying_power)
+        qty = floor_step(budget / price, self.qty_step)
+        if qty <= 0 or qty * price < self.min_notional:
+            return 0.0, (f"预算 {budget:,.0f} USDT 不足最小下单金额 "
+                         f"{self.min_notional:,.0f}（步长 {self.qty_step}）")
+
+        lev_note = f"（{leverage:g}x 杠杆）" if leverage > 1 else ""
+        action = "做空" if is_short else "买入"
+        return qty, f"按预算 {budget:,.0f} USDT{lev_note} {action} {qty:g} 个"
+
     def plan_buy(self, portfolio: Portfolio, signal: Signal,
                  price: float) -> tuple[float, str]:
         """计算这笔买入能买多少币。
@@ -67,53 +131,8 @@ class RiskManager:
         即 3 倍杠杆下：单币上限 = 总资产 × 30% × 3，单笔上限 = 总资产 × 25% × 3，
         但现金底线仍按权益的 min_cash_pct 保留，且最多只能把 (现金-底线) 放大 3 倍。
         """
-        price = safe_float(price)
-        if price <= 0:
-            return 0.0, "没有可用价格"
+        return self._plan_entry(portfolio, signal, price, "long")
 
-        symbol = signal.symbol
-        total = portfolio.total_asset
-        if total <= 0:
-            return 0.0, "账户无资产"
-
-        leverage = max(1.0, float(getattr(portfolio, "leverage", 1.0) or 1.0))
-        lev_tag = f"×{leverage:g}x" if leverage > 1.0 else ""
-
-        # 1) 持仓数量上限（已有持仓的币种不算新增名额）
-        existing = portfolio.position(symbol)
-        if existing and existing.qty < -1e-12:
-            return 0.0, "当前持有空头仓位，请先平空再做多"
-        if not existing and portfolio.position_count >= self.max_positions:
-            return 0.0, f"已持有 {portfolio.position_count} 个币种，达到上限 {self.max_positions}"
-
-        # 2) 单币市值上限（杠杆倍数放大名义仓位上限）
-        cap_by_position = total * self.max_position_pct * leverage
-        held_value = existing.market_value if existing and existing.qty > 0 else 0.0
-        room_by_position = cap_by_position - held_value
-        if room_by_position <= self.min_notional:
-            return 0.0, (f"该币仓位已达上限（占总资产 {self.max_position_pct*100:.0f}%"
-                         f"{lev_tag}）")
-
-        # 3) 单笔委托上限
-        cap_by_order = total * self.max_order_pct * leverage
-
-        # 4) 可用购买力（保留最低现金；杠杆放大可开名义仓位）
-        cash_floor = total * self.min_cash_pct
-        usable_cash = max(0.0, portfolio.cash - cash_floor)
-        buying_power = usable_cash * leverage
-        if buying_power <= self.min_notional:
-            return 0.0, "可用现金不足（需保留最低现金比例）"
-
-        budget = min(cap_by_order, room_by_position, buying_power)
-        qty = floor_step(budget / price, self.qty_step)
-        if qty <= 0 or qty * price < self.min_notional:
-            return 0.0, (f"预算 {budget:,.0f} USDT 不足最小下单金额 "
-                         f"{self.min_notional:,.0f}（步长 {self.qty_step}）")
-
-        lev_note = f"（{leverage:g}x 杠杆）" if leverage > 1 else ""
-        return qty, f"按预算 {budget:,.0f} USDT{lev_note} 买入 {qty:g} 个"
-
-    # ------------------------------------------------------------ 做空
     def plan_short(self, portfolio: Portfolio, signal: Signal,
                    price: float) -> tuple[float, str]:
         """计算这笔做空能开多少币。与 plan_buy 对称，但用「可用保证金」算购买力。
@@ -121,43 +140,7 @@ class RiskManager:
         风控上限同样按杠杆放大：单币/单笔上限 = 总资产 × 比例 × 杠杆；
         可用保证金 = 权益 - 总敞口/杠杆，再扣掉最低现金底线。
         """
-        price = safe_float(price)
-        if price <= 0:
-            return 0.0, "没有可用价格"
-        symbol = signal.symbol
-        total = portfolio.total_asset
-        if total <= 0:
-            return 0.0, "账户无资产"
-
-        leverage = max(1.0, float(getattr(portfolio, "leverage", 1.0) or 1.0))
-        lev_tag = f"×{leverage:g}x" if leverage > 1.0 else ""
-        existing = portfolio.position(symbol)
-        if existing and existing.qty > 1e-12:
-            return 0.0, "当前持有多头仓位，请先平多再做空"
-        if not existing and portfolio.position_count >= self.max_positions:
-            return 0.0, f"已持有 {portfolio.position_count} 个币种，达到上限 {self.max_positions}"
-
-        cap_by_position = total * self.max_position_pct * leverage
-        held_value = abs(existing.market_value) if existing and existing.qty < 0 else 0.0
-        room_by_position = cap_by_position - held_value
-        if room_by_position <= self.min_notional:
-            return 0.0, (f"该币空头仓位已达上限（占总资产 {self.max_position_pct*100:.0f}%"
-                         f"{lev_tag}）")
-        cap_by_order = total * self.max_order_pct * leverage
-
-        cash_floor = total * self.min_cash_pct
-        available = max(0.0, portfolio.available_margin() - cash_floor)
-        buying_power = available * leverage
-        if buying_power <= self.min_notional:
-            return 0.0, "可用保证金不足（需保留最低现金比例）"
-
-        budget = min(cap_by_order, room_by_position, buying_power)
-        qty = floor_step(budget / price, self.qty_step)
-        if qty <= 0 or qty * price < self.min_notional:
-            return 0.0, (f"预算 {budget:,.0f} USDT 不足最小下单金额 "
-                         f"{self.min_notional:,.0f}（步长 {self.qty_step}）")
-        lev_note = f"（{leverage:g}x 杠杆）" if leverage > 1 else ""
-        return qty, f"按预算 {budget:,.0f} USDT{lev_note} 做空 {qty:g} 个"
+        return self._plan_entry(portfolio, signal, price, "short")
 
     def plan_cover(self, portfolio: Portfolio, symbol: str, ratio: float = 1.0) -> float:
         """计算平空数量（返回正数，表示要买回多少个币）。"""

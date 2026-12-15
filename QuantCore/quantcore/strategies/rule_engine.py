@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 
 from ..core.models import Bar, Signal
@@ -170,6 +171,8 @@ def _operand(raw, field: str) -> dict:
             value = float(raw.get("value"))
         except (TypeError, ValueError):
             raise RuleError(f"{field} 的数值不合法") from None
+        if not math.isfinite(value):
+            raise RuleError(f"{field} 的数值不合法")
         return {"kind": "value", "value": value}
 
     if kind != "indicator":
@@ -179,13 +182,19 @@ def _operand(raw, field: str) -> dict:
     if name not in INDICATORS:
         raise RuleError(f"不认识的指标：{name}")
 
+    raw_params = raw.get("params")
+    if raw_params is None:
+        raw_params = {}
+    if not isinstance(raw_params, dict):
+        raise RuleError(f"{field} 的参数格式不对")
     params = {}
     for spec in INDICATORS[name]["params"]:
-        raw_params = raw.get("params") or {}
         try:
             value = float(raw_params.get(spec["key"], spec["default"]))
         except (TypeError, ValueError):
             raise RuleError(f"{field} 的参数 {spec['key']} 不合法") from None
+        if not math.isfinite(value):
+            raise RuleError(f"{field} 的参数 {spec['key']} 不合法")
         lo, hi = float(spec["min"]), float(spec["max"])
         params[spec["key"]] = max(lo, min(hi, value))
     return {"kind": "indicator", "name": name, "params": params}
@@ -379,9 +388,9 @@ class RuleStrategy(Strategy):
     def _group_pass(self, group: dict, i: int, ctx: tuple, cache) -> tuple[bool, int]:
         results = [self._check_rule(rule, i, ctx, cache)
                    for rule in group["rules"]]
-        if group["logic"] == "and":
-            return all(results), sum(1 for r in results if r)
-        return any(results), sum(1 for r in results if r)
+        hit = sum(1 for r in results if r)
+        passed = all(results) if group["logic"] == "and" else any(results)
+        return passed, hit
 
     # ------------------------------------------------------------ 接口
     def evaluate(self, symbol: str, bars: list[Bar],

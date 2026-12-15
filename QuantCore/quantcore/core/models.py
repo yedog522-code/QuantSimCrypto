@@ -170,6 +170,16 @@ class Position:
             return 0.0
         return self.pnl / self.cost_value
 
+    def to_view(self) -> dict:
+        """策略 evaluate() 用的持仓摘要（纯字典，策略不直接碰 Position 对象）。"""
+        return {
+            "qty": self.qty,
+            "abs_qty": abs(self.qty),
+            "direction": self.direction,
+            "avg_cost": self.avg_cost,
+            "pnl_pct": self.pnl_pct,
+        }
+
     def to_dict(self) -> dict:
         return {
             "symbol": self.symbol,

@@ -33,7 +33,7 @@ from ..core.marketclock import MarketClock
 from ..core.models import Bar, Order, Quote, Signal
 from ..core.portfolio import Portfolio
 from ..data.base import DataSource
-from ..strategies.base import Strategy
+from ..strategies.base import Strategy, classify_signal
 from ..utils import RingLog, floor_step, fmt_price, fmt_qty, now_ts, safe_float
 from . import state_store
 from .metrics import compute_metrics
@@ -353,11 +353,7 @@ class LiveEngine:
                 continue
             bars = self._get_bars(symbol)
             pos = self.portfolio.position(symbol)
-            pos_view = None
-            if pos and abs(pos.qty) > 1e-12:
-                pos_view = {"qty": pos.qty, "abs_qty": abs(pos.qty),
-                            "direction": pos.direction,
-                            "avg_cost": pos.avg_cost, "pnl_pct": pos.pnl_pct}
+            pos_view = pos.to_view() if pos and abs(pos.qty) > 1e-12 else None
 
             row = {
                 "symbol": symbol,
@@ -393,14 +389,14 @@ class LiveEngine:
 
             if not sig:
                 continue
-            action = (sig.action or "").lower()
-            if action == "sell" and pos_view and pos_view["direction"] == "long":
+            action = classify_signal(sig, pos_view)
+            if action == "sell":
                 sell_signals.append(sig)
-            elif action == "cover" and pos_view and pos_view["direction"] == "short":
+            elif action == "cover":
                 cover_signals.append(sig)
-            elif action == "buy" and not pos_view:
+            elif action == "buy":
                 buy_signals.append(sig)
-            elif action == "short" and not pos_view:
+            elif action == "short":
                 short_signals.append(sig)
 
         with self._lock:
@@ -487,7 +483,7 @@ class LiveEngine:
                 self.pending.append(order)
             self.logs.warn(
                 f"待确认：{side_text(side, direction)} {self._label(symbol)} {fmt_qty(qty)} 个 "
-                f"@ {fmt_price(price)}｜{reason}",
+                f"@ {fmt_price(order.price)}｜{reason}",
                 order_id=order.id,
             )
             return
@@ -547,7 +543,7 @@ class LiveEngine:
         delta_fee = round(cum_fee - order.fee, 10)
 
         if delta_qty > 1e-10:
-            price = delta_amount / delta_qty if delta_qty else 0.0
+            price = delta_amount / delta_qty
             if price <= 0:
                 price = safe_float(receipt.get("price")) or order.price
             self._book_fill(order, delta_qty, price, max(0.0, delta_fee))
@@ -764,9 +760,17 @@ class LiveEngine:
             quote = self.quotes.get(order.symbol)
             latest = safe_float(quote.last) if quote else 0.0
 
+        def fail(message: str) -> dict:
+            # 校验没通过时把单子放回待确认列表：用户还能稍后重试或手动忽略，
+            # 而不是一点确认单子就凭空消失。
+            with self._lock:
+                if order not in self.pending:
+                    self.pending.append(order)
+            return {"ok": False, "message": message}
+
         if latest <= 0:
             self.logs.error(f"确认失败：{self._label(order.symbol)} 没有最新行情")
-            return {"ok": False, "message": "没有最新行情，请稍后再试"}
+            return fail("没有最新行情，请稍后再试")
 
         # 价格变了，重新算能开/能平多少
         direction = order.direction or "long"
@@ -776,7 +780,7 @@ class LiveEngine:
             qty, note = self.risk.plan_buy(self.portfolio, fake_signal, latest)
             if qty <= 0:
                 self.logs.warn(f"确认失败：{note}")
-                return {"ok": False, "message": note}
+                return fail(note)
             order.qty = qty
         elif direction == "short" and order.side == "sell":
             fake_signal = Signal(symbol=order.symbol, action="short",
@@ -784,12 +788,12 @@ class LiveEngine:
             qty, note = self.risk.plan_short(self.portfolio, fake_signal, latest)
             if qty <= 0:
                 self.logs.warn(f"确认失败：{note}")
-                return {"ok": False, "message": note}
+                return fail(note)
             order.qty = qty
         elif direction == "short" and order.side == "buy":
             qty = self.risk.plan_cover(self.portfolio, order.symbol, 1.0)
             if qty <= 0:
-                return {"ok": False, "message": "没有可平仓的空头持仓"}
+                return fail("没有可平仓的空头持仓")
             order.qty = qty
         order.price = self._aggressive_price(order.symbol, order.side, latest)
 
@@ -974,7 +978,7 @@ class LiveEngine:
                 if self.day_start_asset else 0.0,
                 "halted_today": self.halted_today,
                 "last_error": self._last_error,
-                "restored": bool(getattr(self, "restored", False)),
+                "restored": bool(self.restored),
                 # 账户数字的来源：exchange = 直接读币交所（与控制台同源）
                 #                    local    = 本地纸面账本
                 "account_source": self.account_source,
@@ -1057,7 +1061,8 @@ class LiveEngine:
         """带短缓存的 K 线读取，避免每轮都打接口。"""
         ttl = max(1.5, self.tick_interval * 1.1)
         now = time.time()
-        cached = self._bars_cache.get(symbol)
+        with self._lock:
+            cached = self._bars_cache.get(symbol)
         if cached and now - cached[0] < ttl:
             return cached[1]
         try:
@@ -1065,7 +1070,8 @@ class LiveEngine:
         except Exception as exc:
             self.logs.warn(f"{symbol} 取 K 线失败：{exc}")
             return cached[1] if cached else []
-        self._bars_cache[symbol] = (now, bars)
+        with self._lock:
+            self._bars_cache[symbol] = (now, bars)
         return bars
 
     def _on_cooldown(self, symbol: str) -> bool:

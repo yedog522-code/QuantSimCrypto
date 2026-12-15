@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from ..core.models import Bar, Signal
 from ..core.portfolio import Portfolio
-from ..strategies.base import Strategy
+from ..strategies.base import Strategy, classify_signal
 from ..utils import safe_float, ts_to_day, ts_to_str
 from .costs import apply_slippage, calc_fee
 from .metrics import compute_metrics
@@ -212,26 +212,12 @@ class BacktestEngine:
                 if idx is None or idx < strategy.warmup:
                     continue
                 pos = portfolio.position(sym)
-                pos_view = None
-                if pos and abs(pos.qty) > 1e-12:
-                    pos_view = {"qty": pos.qty, "abs_qty": abs(pos.qty),
-                                "direction": pos.direction,
-                                "avg_cost": pos.avg_cost,
-                                "pnl_pct": pos.pnl_pct}
+                pos_view = pos.to_view() if pos and abs(pos.qty) > 1e-12 else None
                 try:
                     sig = strategy.evaluate(sym, bars, pos_view, index=idx)
                 except Exception:
                     continue  # 单个币种算错不影响整体回测
-                if not sig:
-                    continue
-                action = (sig.action or "").lower()
-                if action == "sell" and pos_view and pos_view["direction"] == "long":
-                    pending.append(sig)
-                elif action == "cover" and pos_view and pos_view["direction"] == "short":
-                    pending.append(sig)
-                elif action == "buy" and not pos_view:
-                    pending.append(sig)
-                elif action == "short" and not pos_view:
+                if classify_signal(sig, pos_view):
                     pending.append(sig)
 
         benchmark = self._benchmark(bars_map, index_of, all_ts, capital)
@@ -300,6 +286,28 @@ class BacktestEngine:
         return bar.close
 
     # ------------------------------------------------------------ 成交记录
+    @staticmethod
+    def _append_trade(trades: list, ts: int, symbol: str, names: dict, *,
+                      side: str, direction: str, qty: float, price: float,
+                      amount: float, fee: float, pnl: float, reason: str,
+                      strategy: str) -> None:
+        """把一笔成交按统一字段格式写进成交明细。"""
+        trades.append({
+            "ts": ts,
+            "date": ts_to_str(ts),
+            "symbol": symbol,
+            "name": names.get(symbol, ""),
+            "side": side,
+            "direction": direction,
+            "qty": round(qty, 8),
+            "price": round(price, 6),
+            "amount": round(amount, 2),
+            "fee": round(fee, 4),
+            "pnl": pnl,
+            "reason": reason,
+            "strategy": strategy,
+        })
+
     def _do_buy(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
                 reason: str, trades: list, names: dict, ts: int,
                 strategy_key: str) -> None:
@@ -307,21 +315,10 @@ class BacktestEngine:
         amount = fill * qty
         fee = calc_fee(amount, "buy", self.fee_conf, "taker")
         if portfolio.buy(symbol, qty, fill, fee, names.get(symbol, ""), ts):
-            trades.append({
-                "ts": ts,
-                "date": ts_to_str(ts),
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "side": "buy",
-                "direction": "long",
-                "qty": round(qty, 8),
-                "price": round(fill, 6),
-                "amount": round(amount, 2),
-                "fee": round(fee, 4),
-                "pnl": 0.0,
-                "reason": reason,
-                "strategy": strategy_key,
-            })
+            self._append_trade(trades, ts, symbol, names, side="buy",
+                               direction="long", qty=qty, price=fill,
+                               amount=amount, fee=fee, pnl=0.0,
+                               reason=reason, strategy=strategy_key)
 
     def _do_sell(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
                  reason: str, trades: list, names: dict, ts: int) -> None:
@@ -334,21 +331,10 @@ class BacktestEngine:
         fee = calc_fee(amount, "sell", self.fee_conf, "taker")
         pnl = round((fill - avg_cost) * qty - fee, 2)
         if portfolio.sell(symbol, qty, fill, fee):
-            trades.append({
-                "ts": ts,
-                "date": ts_to_str(ts),
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "side": "sell",
-                "direction": "long",
-                "qty": round(qty, 8),
-                "price": round(fill, 6),
-                "amount": round(amount, 2),
-                "fee": round(fee, 4),
-                "pnl": pnl,
-                "reason": reason,
-                "strategy": "",
-            })
+            self._append_trade(trades, ts, symbol, names, side="sell",
+                               direction="long", qty=qty, price=fill,
+                               amount=amount, fee=fee, pnl=pnl,
+                               reason=reason, strategy="")
 
     def _do_short(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
                   reason: str, trades: list, names: dict, ts: int,
@@ -358,21 +344,10 @@ class BacktestEngine:
         amount = fill * qty
         fee = calc_fee(amount, "sell", self.fee_conf, "taker")
         if portfolio.open_short(symbol, qty, fill, fee, names.get(symbol, ""), ts):
-            trades.append({
-                "ts": ts,
-                "date": ts_to_str(ts),
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "side": "short",
-                "direction": "short",
-                "qty": round(qty, 8),
-                "price": round(fill, 6),
-                "amount": round(amount, 2),
-                "fee": round(fee, 4),
-                "pnl": 0.0,
-                "reason": reason,
-                "strategy": strategy_key,
-            })
+            self._append_trade(trades, ts, symbol, names, side="short",
+                               direction="short", qty=qty, price=fill,
+                               amount=amount, fee=fee, pnl=0.0,
+                               reason=reason, strategy=strategy_key)
 
     def _do_cover(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
                   reason: str, trades: list, names: dict, ts: int) -> None:
@@ -386,21 +361,10 @@ class BacktestEngine:
         fee = calc_fee(amount, "buy", self.fee_conf, "taker")
         pnl = round((avg_cost - fill) * qty - fee, 2)
         if portfolio.cover(symbol, qty, fill, fee):
-            trades.append({
-                "ts": ts,
-                "date": ts_to_str(ts),
-                "symbol": symbol,
-                "name": names.get(symbol, ""),
-                "side": "cover",
-                "direction": "short",
-                "qty": round(qty, 8),
-                "price": round(fill, 6),
-                "amount": round(amount, 2),
-                "fee": round(fee, 4),
-                "pnl": pnl,
-                "reason": reason,
-                "strategy": "",
-            })
+            self._append_trade(trades, ts, symbol, names, side="cover",
+                               direction="short", qty=qty, price=fill,
+                               amount=amount, fee=fee, pnl=pnl,
+                               reason=reason, strategy="")
 
     # ------------------------------------------------------------ 基准
     def _benchmark(self, bars_map: dict, index_of: dict, all_ts: list[int],

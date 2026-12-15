@@ -202,7 +202,7 @@ def cross_up(fast: Sequence[Num], slow: Sequence[Num], i: int) -> bool:
         return False
     a0, b0 = fast[i - 1], slow[i - 1]
     a1, b1 = fast[i], slow[i]
-    if None in (a0, b0, a1, b1):
+    if a0 is None or b0 is None or a1 is None or b1 is None:
         return False
     return a0 <= b0 and a1 > b1
 
@@ -213,6 +213,6 @@ def cross_down(fast: Sequence[Num], slow: Sequence[Num], i: int) -> bool:
         return False
     a0, b0 = fast[i - 1], slow[i - 1]
     a1, b1 = fast[i], slow[i]
-    if None in (a0, b0, a1, b1):
+    if a0 is None or b0 is None or a1 is None or b1 is None:
         return False
     return a0 >= b0 and a1 < b1

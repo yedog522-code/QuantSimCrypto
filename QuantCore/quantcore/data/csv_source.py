@@ -76,11 +76,12 @@ class CsvSource(DataSource):
 
     def _load_all(self) -> None:
         for fname in sorted(os.listdir(self.root)):
+            path = os.path.join(self.root, fname)
             stem, ext = os.path.splitext(fname)
-            if ext.lower() not in (".csv", ".txt"):
+            if ext.lower() not in (".csv", ".txt") or not os.path.isfile(path):
                 continue
             symbol = _filename_to_symbol(stem)
-            bars = self._read_file(os.path.join(self.root, fname))
+            bars = self._read_file(path)
             if bars:
                 self._cache[symbol] = bars
                 self._names[symbol] = symbol
@@ -92,7 +93,8 @@ class CsvSource(DataSource):
                 reader = csv.DictReader(fh)
                 if not reader.fieldnames:
                     return []
-                fields = {name.strip().lower(): name for name in reader.fieldnames}
+                fields = {name.strip().lower(): name for name in reader.fieldnames
+                          if isinstance(name, str)}
                 need = ("open", "high", "low", "close")
                 if any(k not in fields for k in need):
                     print(f"[csv] 跳过 {os.path.basename(path)}：缺少必需列 {need}")
@@ -108,15 +110,22 @@ class CsvSource(DataSource):
                     close = safe_float(row.get(fields["close"]))
                     if not ts or close <= 0:
                         continue
+                    open_p = safe_float(row.get(fields["open"]), close)
+                    if open_p <= 0:
+                        open_p = close
+                    high_p = safe_float(row.get(fields["high"]), close)
+                    low_p = safe_float(row.get(fields["low"]), close)
+                    # 修正脏数据里的高低点倒挂，保证 low <= open/close <= high
                     bars.append(Bar(
                         ts=ts,
-                        open=safe_float(row.get(fields["open"]), close),
-                        high=safe_float(row.get(fields["high"]), close),
-                        low=safe_float(row.get(fields["low"]), close),
+                        open=open_p,
+                        high=max(high_p, open_p, close),
+                        low=min(low_p, open_p, close) if low_p > 0 else min(open_p, close),
                         close=close,
                         volume=safe_float(row.get(vol_key)) if vol_key else 0.0,
                     ))
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError, csv.Error) as exc:
+            # 单个坏文件（编码错/损坏）只跳过它，不影响其他交易对
             print(f"[csv] 读取 {path} 失败：{exc}")
             return []
         bars.sort(key=lambda b: b.ts)

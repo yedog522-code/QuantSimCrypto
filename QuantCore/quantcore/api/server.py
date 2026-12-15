@@ -23,6 +23,10 @@ from .app import App, AppError
 # ================================================================ 路由
 Route = tuple[str, re.Pattern, str]
 
+# 请求体大小上限（1 MB）：这个服务只接收短小的 JSON 指令，
+# 不设上限的话一个超大 Content-Length 就能把内存吃满。
+MAX_BODY_BYTES = 1024 * 1024
+
 
 def _r(method: str, pattern: str, handler: str) -> Route:
     return method, re.compile("^" + pattern + "$"), handler
@@ -41,6 +45,7 @@ ROUTES: list[Route] = [
     _r("GET", r"/api/state", "state"),
     _r("GET", r"/api/klines", "klines"),
     _r("GET", r"/api/depth", "depth"),
+    _r("GET", r"/api/market/sentiment", "market_sentiment"),
 
     _r("POST", r"/api/session/start", "start"),
     _r("POST", r"/api/session/stop", "stop"),
@@ -107,6 +112,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             length = 0
         if length <= 0:
             return {}
+        if length > MAX_BODY_BYTES:
+            raise AppError("body_too_large", "请求体过大（上限 1 MB）", 413)
         raw = self.rfile.read(length)
         if not raw.strip():
             return {}
@@ -189,6 +196,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         symbol = (query.get("symbol") or [""])[0]
         return self.app.depth(symbol)
 
+    def _h_market_sentiment(self, body, query):
+        return self.app.sentiment()
+
     def _h_start(self, body, query):
         return self.app.start_session(body)
 
@@ -204,7 +214,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _order_id(self, body) -> int:
         try:
             return int(body.get("order_id") or body.get("id") or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise AppError("bad_order", "委托编号不合法") from None
 
     def _h_confirm(self, body, query):
@@ -227,7 +237,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         return {"ok": True, "result": result}
 
     def _h_source(self, body, query):
-        kind = (body.get("source") or "").strip() or None
+        kind = str(body.get("source") or "").strip() or None
         health = self.app.reload_source(kind)
         return {"ok": True, "source": health}
 

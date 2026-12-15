@@ -105,6 +105,47 @@ class Portfolio:
     def position_count(self) -> int:
         return sum(1 for p in self.positions.values() if abs(p.qty) > 1e-12)
 
+    def _can_open(self, notional: float, fee: float) -> bool:
+        """开仓保证金校验：可用保证金 ≥ 名义金额 / 杠杆 + 手续费。"""
+        leverage = max(1.0, float(self.leverage or 1.0))
+        own_margin = notional / leverage + fee
+        return own_margin <= self.available_margin() + 1e-6
+
+    @staticmethod
+    def _build_position(item: dict, old: Position | None = None) -> tuple[str, Position] | None:
+        """把接口快照/存档里的一条持仓转成 Position；字段无效时返回 None。
+
+        apply_account 与 from_state 共用这一套解析：symbol/qty 校验、
+        多空 peak（多头取最高价、空头取最低价）以及旧极值的继承规则。
+        """
+        if not isinstance(item, dict):
+            return None
+        symbol = str(item.get("symbol") or "").strip()
+        qty = safe_float(item.get("qty"))
+        if not symbol or abs(qty) <= 1e-12:
+            return None
+        avg_cost = safe_float(item.get("avg_cost"))
+        last = safe_float(item.get("last")) or avg_cost
+        if old is not None and (old.qty < 0) != (qty < 0):
+            old = None                     # 方向变了，旧极值不再适用
+        old_peak = old.peak if old else 0.0
+        raw_peak = safe_float(item.get("peak"))
+        if qty > 0:
+            peak = max(raw_peak, last, avg_cost, old_peak)
+        else:
+            candidates = [v for v in (raw_peak, last, avg_cost, old_peak) if v > 0]
+            peak = min(candidates) if candidates else last
+        return symbol, Position(
+            symbol=symbol,
+            name=str(item.get("name") or (old.name if old else "")),
+            qty=qty,
+            avg_cost=avg_cost,
+            last=last,
+            peak=peak,
+            opened_at=int(safe_float(item.get("opened_at")))
+            or (old.opened_at if old else 0),
+        )
+
     # ------------------------------------------------------------ 交易
     def _repay_debt(self) -> float:
         """用可用现金自动还款（卖出回款、成交找零之后调用）。"""
@@ -148,9 +189,7 @@ class Portfolio:
             return False                      # 持空不能直接开多，需先平空
         notional = price * qty
         cost = notional + fee
-        leverage = max(1.0, float(self.leverage or 1.0))
-        own_margin = notional / leverage + fee
-        if own_margin > self.available_margin() + 1e-6:
+        if not self._can_open(notional, fee):
             return False
         # 自有现金不够全额时，差额自动借入
         borrow = max(0.0, cost - self.cash)
@@ -220,9 +259,7 @@ class Portfolio:
         if pos and pos.qty > 1e-12:
             return False                      # 持多不能直接开空，需先平多
         notional = price * qty
-        leverage = max(1.0, float(self.leverage or 1.0))
-        own_margin = notional / leverage + fee
-        if own_margin > self.available_margin() + 1e-6:
+        if not self._can_open(notional, fee):
             return False
 
         self.cash += notional - fee
@@ -316,31 +353,11 @@ class Portfolio:
             if not isinstance(item, dict):
                 continue
             symbol = str(item.get("symbol") or "").strip()
-            qty = safe_float(item.get("qty"))
-            if not symbol or abs(qty) <= 1e-12:
-                continue
-            old = self.positions.get(symbol)
-            avg_cost = safe_float(item.get("avg_cost"))
-            last = safe_float(item.get("last")) or avg_cost
             # 交易所不给 peak（它不管移动止损），沿用本地记过的极值，
             # 否则每次对账都会把「持仓期最高/最低价」冲掉，移动止损就失效了
-            old_peak = old.peak if (old and (old.qty < 0) == (qty < 0)) else 0.0
-            if qty > 0:
-                peak = max(safe_float(item.get("peak")), last, avg_cost, old_peak)
-            else:
-                candidates = [v for v in (safe_float(item.get("peak")), last,
-                                          avg_cost, old_peak) if v > 0]
-                peak = min(candidates) if candidates else last
-            merged[symbol] = Position(
-                symbol=symbol,
-                name=str(item.get("name") or (old.name if old else "")),
-                qty=qty,
-                avg_cost=avg_cost,
-                last=last,
-                peak=peak,
-                opened_at=int(safe_float(item.get("opened_at")))
-                or (old.opened_at if old else 0),
-            )
+            built = self._build_position(item, self.positions.get(symbol))
+            if built:
+                merged[built[0]] = built[1]
         # 交易所已经没有的币，本地也必须清掉（否则持仓数对不上）
         self.positions = merged
         return True
@@ -403,29 +420,9 @@ class Portfolio:
         pf.fill_count = int(safe_float(state.get("fill_count")))
 
         for item in state.get("positions") or []:
-            if not isinstance(item, dict):
-                continue
-            symbol = str(item.get("symbol") or "").strip()
-            qty = safe_float(item.get("qty"))
-            if not symbol or abs(qty) <= 1e-12:
-                continue
-            avg_cost = safe_float(item.get("avg_cost"))
-            last = safe_float(item.get("last")) or avg_cost
-            raw_peak = safe_float(item.get("peak"))
-            if qty > 0:
-                peak = max(raw_peak, last, avg_cost)
-            else:
-                candidates = [v for v in (raw_peak, last, avg_cost) if v > 0]
-                peak = min(candidates) if candidates else last
-            pf.positions[symbol] = Position(
-                symbol=symbol,
-                name=str(item.get("name") or ""),
-                qty=qty,
-                avg_cost=avg_cost,
-                last=last,
-                peak=peak,
-                opened_at=int(safe_float(item.get("opened_at"))),
-            )
+            built = cls._build_position(item)
+            if built:
+                pf.positions[built[0]] = built[1]
         return pf
 
     # ------------------------------------------------------------ 输出
@@ -438,6 +435,7 @@ class Portfolio:
         short_value = round(self.short_value, 2)
         gross_value = round(self.gross_value, 2)
         available = self.available_margin()
+        ratio = self.margin_ratio
         return {
             "cash": round(self.cash, 2),
             "frozen_cash": round(self.frozen_cash, 2),
@@ -456,8 +454,7 @@ class Portfolio:
             "leverage": round(self.leverage, 2),
             "debt": round(self.debt, 2),
             "total_interest": round(self.total_interest, 4),
-            "margin_ratio": round(self.margin_ratio, 2)
-            if self.margin_ratio is not None else None,
+            "margin_ratio": round(ratio, 2) if ratio is not None else None,
             "available_margin": round(available, 2),
             "buying_power": round(available * self.leverage, 2),
             "position_count": self.position_count,

@@ -97,12 +97,13 @@ def compute_metrics(equity_curve: list[dict], trades: list[dict],
     volatility = std * math.sqrt(periods_per_year)
 
     # ---------------- 交易统计 ----------------
-    sells = [t for t in trades if t.get("side") == "sell"]
-    wins = [t for t in sells if safe_float(t.get("pnl")) > 0]
-    losses = [t for t in sells if safe_float(t.get("pnl")) < 0]
+    # 平多（sell）与平空（cover）都算已平仓交易；开多/开空（buy/short）不计入胜负
+    closed = [t for t in trades if t.get("side") in ("sell", "cover")]
+    wins = [t for t in closed if safe_float(t.get("pnl")) > 0]
+    losses = [t for t in closed if safe_float(t.get("pnl")) < 0]
     gross_win = sum(safe_float(t.get("pnl")) for t in wins)
     gross_loss = abs(sum(safe_float(t.get("pnl")) for t in losses))
-    win_rate = len(wins) / len(sells) if sells else 0.0
+    win_rate = len(wins) / len(closed) if closed else 0.0
     profit_factor = (gross_win / gross_loss) if gross_loss > 1e-9 else (float("inf") if gross_win > 0 else 0.0)
     avg_win = gross_win / len(wins) if wins else 0.0
     avg_loss = gross_loss / len(losses) if losses else 0.0
@@ -148,7 +149,7 @@ def compute_metrics(equity_curve: list[dict], trades: list[dict],
         "avg_loss": round(avg_loss, 2),
         "payoff": round(payoff, 2),
         "trade_count": len(trades),
-        "closed_count": len(sells),
+        "closed_count": len(closed),
         "fee_total": round(total_fee, 2),
         "avg_exposure": round(avg_exposure * 100, 1),
         "trading_bars": bars,

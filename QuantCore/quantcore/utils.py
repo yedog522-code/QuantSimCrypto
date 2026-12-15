@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import urllib.error
@@ -46,15 +47,19 @@ def safe_float(value, default: float = 0.0) -> float:
     except (TypeError, ValueError):
         return default
     # NaN / inf 一律当默认值，避免污染下游计算
-    if out != out or out in (float("inf"), float("-inf")):
-        return default
-    return out
+    return out if math.isfinite(out) else default
 
 
 def safe_int(value, default: int = 0) -> int:
     try:
-        return int(float(value))
+        out = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(out):
+        return default
+    try:
+        return int(out)
+    except (OverflowError, ValueError):
         return default
 
 
@@ -79,7 +84,8 @@ def floor_step(qty: float, step: float) -> float:
     units = int(round(qty / step, 6) // 1)
     if units <= 0:
         return 0.0
-    decimals = max(0, len(str(step).split(".")[-1])) if "." in str(step) else 0
+    step_text = str(step)
+    decimals = len(step_text.split(".")[-1]) if "." in step_text else 0
     return round(units * step, min(decimals + 2, 10))
 
 
@@ -139,10 +145,11 @@ class RingLog:
     def add(self, level: str, text: str, **extra) -> dict:
         with self._lock:
             self._seq += 1
+            ts = now_ts()
             item = {
                 "id": self._seq,
-                "ts": now_ts(),
-                "time": ts_to_str(now_ts()),
+                "ts": ts,
+                "time": ts_to_str(ts),
                 "level": level,
                 "text": text,
             }

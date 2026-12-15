@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from ..exchange_client import ExchangeClient
-from ..utils import HttpError, safe_float
+from ..utils import HttpError, safe_float, safe_int
 from .base import BrokerAdapter, BrokerError
 
 
@@ -101,7 +101,7 @@ class SimMarketBroker(BrokerAdapter):
 
     def cancel_order(self, order_id: str) -> dict:
         try:
-            resp = self.client.post("/api/orders/cancel", {"id": safe_float(order_id)})
+            resp = self.client.post("/api/orders/cancel", {"id": safe_int(order_id, 0)})
         except HttpError as exc:
             raise BrokerError(exc.code, exc.message) from None
         return {"ok": True, "cancelled_qty": safe_float(resp.get("cancelled_qty"))}

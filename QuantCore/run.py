@@ -128,6 +128,7 @@ def self_check(cfg: dict) -> int:
 
     # 5) 回测跑一遍
     try:
+        from quantcore import config as cfg_mod
         from quantcore.engine.backtest import BacktestEngine
         from quantcore.strategies import get_strategy
         sample = [item["symbol"] for item in symbols[:6]]
@@ -138,8 +139,10 @@ def self_check(cfg: dict) -> int:
                 bars_map[symbol] = bars
         names = {item["symbol"]: item.get("name", "") for item in symbols}
         result = BacktestEngine(cfg.get("risk"), cfg.get("fees"),
-                                cfg_mod_bars_per_year(cfg)).run(
+                                cfg_mod.bars_per_year(cfg)).run(
             get_strategy("ma_cross"), bars_map, float(cfg.get("capital", 100000)), names)
+        if not result.get("ok"):
+            raise RuntimeError(result.get("message") or "回测没有跑出结果")
         metrics = result["metrics"]
         print(f"[5/7] 回测自检：{len(bars_map)} 个标的｜"
               f"收益 {metrics['total_return']}%｜"
@@ -177,11 +180,6 @@ def self_check(cfg: dict) -> int:
     print("  自检结果：" + ("全部通过，可以启动。" if ok else "存在问题，请检查上面标红的项。"))
     print("=" * 58)
     return 0 if ok else 2
-
-
-def cfg_mod_bars_per_year(cfg: dict) -> int:
-    from quantcore import config
-    return config.bars_per_year(cfg)
 
 
 if __name__ == "__main__":

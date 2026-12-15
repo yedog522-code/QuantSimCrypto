@@ -15,6 +15,8 @@ import copy
 import json
 import os
 
+from .utils import safe_float
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -139,14 +141,22 @@ def _deep_merge(base: dict, override: dict) -> dict:
     return out
 
 
+# 用 --config 指定的配置文件路径。为空表示用默认的 config.json。
+# 保存配置时写回这个路径，避免「用 config.simmarket.json 启动，
+# 切换数据源却把默认 config.json 覆盖了」。
+_ACTIVE_PATH: str | None = None
+
+
 def load(path: str | None = None) -> dict:
     """读取配置；文件不存在或损坏时回退到默认配置并写回。
 
     path 为空时读项目根目录的 config.json。想同时维护「离线模拟」和
     「接币交所」两套配置，可以用 --config 指定另一份文件。
     """
-    os.makedirs(DATA_DIR, exist_ok=True)
+    global _ACTIVE_PATH
     target = path or CONFIG_PATH
+    if path:
+        _ACTIVE_PATH = target
     if not os.path.exists(target):
         if path:
             # 指定的配置文件不存在：不擅自往默认位置写文件，直接用默认值跑
@@ -165,12 +175,15 @@ def load(path: str | None = None) -> dict:
     return _deep_merge(DEFAULT_CONFIG, raw)
 
 
-def save(cfg: dict) -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
+def save(cfg: dict, path: str | None = None) -> None:
+    """保存配置。默认写回当前生效的配置文件（见 _ACTIVE_PATH）。"""
+    target = path or _ACTIVE_PATH or CONFIG_PATH
+    parent = os.path.dirname(os.path.abspath(target))
+    os.makedirs(parent, exist_ok=True)
+    tmp = target + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, ensure_ascii=False, indent=2)
-    os.replace(tmp, CONFIG_PATH)
+    os.replace(tmp, target)
 
 
 def csv_dir(cfg: dict) -> str:
@@ -183,16 +196,6 @@ def csv_dir(cfg: dict) -> str:
 
 
 # ---------------------------------------------------------------- 杠杆配置
-def _num(value, default: float) -> float:
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return default
-    if out != out or out in (float("inf"), float("-inf")):
-        return default
-    return out
-
-
 def leverage_conf(cfg: dict | None) -> dict:
     """读取杠杆配置并做边界兜底，避免配置文件写错把系统带崩。
 
@@ -203,13 +206,13 @@ def leverage_conf(cfg: dict | None) -> dict:
     - default 夹在 1 ~ 有效 max 之间
     """
     raw = (cfg or {}).get("leverage") or {}
-    rate = max(0.0, _num(raw.get("borrow_rate_daily"), 0.0005))
-    maint = max(0.0, min(0.5, _num(raw.get("maintenance_ratio"), 0.005)))
-    max_lev = max(1.0, min(100.0, _num(raw.get("max"), 100.0)))
+    rate = max(0.0, safe_float(raw.get("borrow_rate_daily"), 0.0005))
+    maint = max(0.0, min(0.5, safe_float(raw.get("maintenance_ratio"), 0.005)))
+    max_lev = max(1.0, min(100.0, safe_float(raw.get("max"), 100.0)))
     if maint > 0:
         max_lev = min(max_lev, 1.0 / (2.0 * maint))
     max_lev = max(1.0, round(max_lev, 2))
-    default = _num(raw.get("default"), 1.0)
+    default = safe_float(raw.get("default"), 1.0)
     default = max(1.0, min(max_lev, default))
     return {
         "default": round(default, 2),

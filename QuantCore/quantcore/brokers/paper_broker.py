@@ -45,6 +45,7 @@ class PaperBroker(BrokerAdapter):
     # ------------------------------------------------------------ 内部
     def _new_record(self, symbol: str, side: str, qty: float, price: float,
                     order_type: str) -> dict:
+        now = int(time.time())
         return {
             "id": f"PB{next(self._seq):06d}",
             "symbol": symbol,
@@ -58,8 +59,8 @@ class PaperBroker(BrokerAdapter):
             "avg_price": 0.0,
             "fee": 0.0,
             "reason": "",
-            "created_ts": int(time.time()),
-            "updated_ts": int(time.time()),
+            "created_ts": now,
+            "updated_ts": now,
             "fills": [],
         }
 
@@ -158,7 +159,7 @@ class PaperBroker(BrokerAdapter):
 
         # 限价单：没吃完就挂进簿子
         self._update_status(rec)
-        if rec["status"] in ("filled",):
+        if rec["status"] == "filled":
             self._settle(rec)
         else:
             with self._lock:
@@ -175,8 +176,7 @@ class PaperBroker(BrokerAdapter):
         rec["status"] = "cancelled" if rec["filled_qty"] <= 0 else "partial"
         rec["reason"] = "用户撤单"
         rec["updated_ts"] = int(time.time())
-        with self._lock:
-            self._history.append(rec)
+        self._settle(rec)                 # 归档并裁剪历史长度，与成交归档走同一条路
         return {"ok": True, "cancelled_qty": round(remaining, 8)}
 
     def list_orders(self, limit: int = 50) -> list[dict]:

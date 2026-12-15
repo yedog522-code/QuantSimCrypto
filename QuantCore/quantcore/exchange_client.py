@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import threading
 
-from .utils import HttpError, http_json
+from .utils import HttpError, http_json, safe_float, safe_int
 
 
 class ExchangeClient:
@@ -22,8 +22,9 @@ class ExchangeClient:
         self.username = str(conf.get("username") or "quant_demo").strip() or "quant_demo"
         self.password = str(conf.get("password") or "quant_demo_2026").strip() or "quant_demo_2026"
         self.auto_register = bool(conf.get("auto_register", True))
-        self.timeout = float(conf.get("timeout") or 8.0)
-        self.retries = max(0, int(conf.get("retries") or 2))
+        # 超时和重试次数来自配置文件，写错（非数字/负数/0）时用安全默认值兜底
+        self.timeout = max(0.5, safe_float(conf.get("timeout"), 8.0))
+        self.retries = min(5, max(0, safe_int(conf.get("retries"), 2)))
 
         self._token = ""
         self._lock = threading.RLock()
