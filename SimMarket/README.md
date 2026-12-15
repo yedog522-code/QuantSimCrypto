@@ -157,6 +157,18 @@ MAINTENANCE_MARGIN_RATIO(0.005)` 与 `effective_max_leverage()`。
   不传时按现有持仓推断，旧调用兼容
 
 完整说明见 [`docs/LONG_SHORT.md`](../docs/LONG_SHORT.md)。
+
+### 市场情绪
+
+交易端左侧「市场」列表下方有紧凑的「市场情绪」卡片，控制台「概览」也展示同样三项：
+
+- **涨跌家数**：16 个交易对中上涨 / 下跌 / 平盘的家数（按最新价 vs 昨收基准）
+- **多空持仓比**：全站多头持仓名义价值 ÷ 空头持仓名义价值（按最新价估值，真实持仓）
+- **恐慌贪婪指数（0~100）**：动量 30% + 广度 30% + 波动率 20% + RSI 20%，
+  分档：极度恐慌 / 恐慌 / 中性 / 贪婪 / 极度贪婪
+
+数据由 `backend/services/sentiment_service.py` 实时计算，接口 `GET /api/market/sentiment`，
+详见 [`docs/SENTIMENT.md`](../docs/SENTIMENT.md)。
 老数据库首次启动会自动补列（`leverage / debt / total_interest / last_interest_ts / debt`），
 不用删库。完整方案见 [`docs/LEVERAGE.md`](../docs/LEVERAGE.md)。
 
@@ -330,6 +342,7 @@ SQLite 单文件：`data/simmarket.db`。表结构见 `backend/schema.sql`。
 |------|------|------|
 | GET | `/api/account` | 账户 + 持仓（含 `leverage / debt / total_interest / margin_ratio / buying_power`） |
 | POST | `/api/account/leverage` | 设置账户杠杆 `{leverage}`（1 ~ 100，受维持保证金率约束） |
+| GET | `/api/market/sentiment` | 市场情绪：涨跌家数、全站多空持仓比、恐慌贪婪指数（公开接口，实时计算） |
 | POST | `/api/orders` | 下单 `{symbol, side, direction, type, price, qty}`（direction: long/short） |
 | POST | `/api/orders/cancel` | 撤单 `{id}` |
 | GET | `/api/orders?limit=` | 委托列表 |
