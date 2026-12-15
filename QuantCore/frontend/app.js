@@ -26,6 +26,7 @@
     klines: [],
     klineSymbol: '',
     orderSide: 'buy',
+    orderDirection: 'long',  // long 做多 | short 做空
     clockSig: '',
     catalog: { indicators: [], operators: [], max_rules: 8 },
     rules: { entry: [], exit: [] },
@@ -101,6 +102,14 @@
     const n = Number(value);
     if (!Number.isFinite(n) || n === 0) return 'flat';
     return n > 0 ? 'up' : 'down';
+  }
+
+  // 开多 / 平多 / 开空 / 平空 的统一说法
+  function actionText(side, direction) {
+    if (direction === 'short') return side === 'sell' ? '开空' : '平空';
+    if (side === 'short') return '开空';
+    if (side === 'cover') return '平空';
+    return side === 'buy' ? '开多' : '平多';
   }
 
   function clock(ts) {
@@ -268,6 +277,16 @@
     }
     box.innerHTML = item.params_schema.map((p) => {
       const value = S.params[p.key];
+      if (p.type === 'bool') {
+        return `
+          <label class="param-check">
+            <input type="checkbox" data-key="${esc(p.key)}" ${value ? 'checked' : ''}>
+            <span>
+              <b>${esc(p.label)}</b>
+              ${p.help ? `<span class="param-help">${esc(p.help)}</span>` : ''}
+            </span>
+          </label>`;
+      }
       const isInt = p.type === 'int';
       const step = p.step != null ? p.step : (isInt ? 1 : 0.1);
       return `
@@ -290,6 +309,11 @@
         S.params[key] = value;
         const label = box.querySelector(`b[data-value="${key}"]`);
         if (label) label.textContent = isInt ? value : num(value, 1);
+      });
+    });
+    box.querySelectorAll('input[type=checkbox]').forEach((input) => {
+      input.addEventListener('change', () => {
+        S.params[input.dataset.key] = input.checked;
       });
     });
   }
@@ -499,7 +523,7 @@
       <div class="confirm-item">
         <div class="confirm-main">
           <div class="confirm-title">
-            <span class="side-tag ${o.side}">${o.side === 'buy' ? '买入' : '卖出'}</span>
+            <span class="side-tag ${o.side}">${actionText(o.side, o.direction)}</span>
             ${esc(o.name || o.symbol)}
             <span class="td-symbol">${esc(o.symbol)}</span>
             <span>${qtyText(o.qty)} 个 @ ${priceText(o.price)}</span>
@@ -565,7 +589,7 @@
     box.innerHTML = `
       <table>
         <thead><tr>
-          <th>交易对</th><th>名称</th><th class="num">数量</th><th class="num">成本价</th>
+          <th>交易对</th><th>名称</th><th>方向</th><th class="num">数量</th><th class="num">成本价</th>
           <th class="num">现价</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">盈亏比例</th>
         </tr></thead>
         <tbody>
@@ -573,7 +597,8 @@
           <tr>
             <td class="td-symbol">${esc(p.symbol)}</td>
             <td class="td-name">${esc(p.name)}</td>
-            <td class="num">${qtyText(p.qty)}</td>
+            <td><span class="dir-tag ${p.direction === 'short' || p.qty < 0 ? 'short' : 'long'}">${(p.direction === 'short' || p.qty < 0) ? '做空' : '做多'}</span></td>
+            <td class="num">${qtyText(Math.abs(p.qty))}</td>
             <td class="num">${priceText(p.avg_cost)}</td>
             <td class="num">${priceText(p.last)}</td>
             <td class="num">${money(p.market_value)}</td>
@@ -602,7 +627,7 @@
       <tr>
         <td class="td-symbol">${clock(o.created_at)}</td>
         <td class="td-symbol">${esc(o.symbol)}</td>
-        <td class="${o.side === 'buy' ? 'up' : 'down'}">${o.side === 'buy' ? '买入' : '卖出'}</td>
+        <td class="${o.side === 'buy' ? 'up' : 'down'}">${actionText(o.side, o.direction)}</td>
         <td>${esc(o.order_type === 'market' ? '市价' : '限价')}</td>
         <td class="num">${qtyText(o.qty)}</td>
         <td class="num">${qtyText(o.filled_qty || 0)}</td>
@@ -654,12 +679,12 @@
           <tr>
             <td class="td-symbol">${esc(t.date || clock(t.ts))}</td>
             <td class="td-symbol">${esc(t.symbol)}</td>
-            <td class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '买入' : '卖出'}</td>
+            <td class="${(t.side === 'buy' || t.side === 'cover') ? 'up' : 'down'}">${actionText(t.side, t.direction)}</td>
             <td class="num">${qtyText(t.qty)}</td>
             <td class="num">${priceText(t.price)}</td>
             <td class="num">${money(t.amount)}</td>
             <td class="num">${num(t.fee, 4)}</td>
-            <td class="num ${pnlClass(t.pnl)}">${t.side === 'sell' ? money(t.pnl) : '—'}</td>
+            <td class="num ${pnlClass(t.pnl)}">${(t.side === 'sell' || t.side === 'cover') ? money(t.pnl) : '—'}</td>
             <td class="td-reason">${esc(t.reason || '')}</td>
           </tr>`).join('')}
         </tbody>
@@ -1186,6 +1211,29 @@
     $('orderAmount').value = price && qty ? money(price * qty) : '—';
   }
 
+  function updateOrderSubmitLabel() {
+    const btn = $('orderSubmit');
+    if (!btn) return;
+    const act = actionText(S.orderSide, S.orderDirection);
+    btn.textContent = `${act}验证撮合`;
+    btn.classList.toggle('sell', S.orderSide === 'sell');
+  }
+
+  function setOrderDirection(dir) {
+    S.orderDirection = dir === 'short' ? 'short' : 'long';
+    document.querySelectorAll('#orderDir button').forEach((b) => {
+      b.className = b.dataset.dir === S.orderDirection
+        ? (S.orderDirection === 'long' ? 'active-long' : 'active-short') : '';
+    });
+    // 切到做空时默认「卖出=开空」，切回做多时默认「买入=开多」
+    S.orderSide = S.orderDirection === 'short' ? 'sell' : 'buy';
+    document.querySelectorAll('#orderSide button').forEach((b) => {
+      b.className = b.dataset.side === S.orderSide
+        ? (S.orderSide === 'buy' ? 'active-buy' : 'active-sell') : '';
+    });
+    updateOrderSubmitLabel();
+  }
+
   // ============================================================ 回测渲染
   const LIVE_LABELS = ['总资产', '今日盈亏', '持仓市值', '可用现金'];
   const BT_LABELS = ['总收益率', '年化收益', '最大回撤', '夏普比率'];
@@ -1241,14 +1289,15 @@
 
   function renderFinalPositions(rows) {
     return `<table>
-      <thead><tr><th>交易对</th><th>名称</th><th class="num">数量</th>
+      <thead><tr><th>交易对</th><th>名称</th><th>方向</th><th class="num">数量</th>
       <th class="num">成本价</th><th class="num">现价</th><th class="num">市值</th>
       <th class="num">浮动盈亏</th></tr></thead>
       <tbody>${rows.map((p) => `
         <tr>
           <td class="td-symbol">${esc(p.symbol)}</td>
           <td class="td-name">${esc(p.name)}</td>
-          <td class="num">${qtyText(p.qty)}</td>
+          <td><span class="dir-tag ${p.direction === 'short' || p.qty < 0 ? 'short' : 'long'}">${(p.direction === 'short' || p.qty < 0) ? '做空' : '做多'}</span></td>
+          <td class="num">${qtyText(Math.abs(p.qty))}</td>
           <td class="num">${priceText(p.avg_cost)}</td>
           <td class="num">${priceText(p.last)}</td>
           <td class="num">${money(p.market_value)}</td>
@@ -1397,6 +1446,7 @@
         body: {
           symbol: S.bookSymbol,
           side: S.orderSide,
+          direction: S.orderDirection,
           type,
           price,
           qty,
@@ -1843,6 +1893,9 @@
 
     $('orderForm').addEventListener('submit', handleManualOrder);
     $('bookSelect').addEventListener('change', (ev) => selectBookSymbol(ev.target.value));
+    document.querySelectorAll('#orderDir button').forEach((btn) => {
+      btn.addEventListener('click', () => setOrderDirection(btn.dataset.dir));
+    });
     document.querySelectorAll('#orderSide button').forEach((btn) => {
       btn.addEventListener('click', () => {
         S.orderSide = btn.dataset.side;
@@ -1850,8 +1903,10 @@
           b.className = b.dataset.side === S.orderSide
             ? (S.orderSide === 'buy' ? 'active-buy' : 'active-sell') : '';
         });
+        updateOrderSubmitLabel();
       });
     });
+    updateOrderSubmitLabel();
     $('orderPrice').addEventListener('input', updateOrderAmount);
     $('orderQty').addEventListener('input', updateOrderAmount);
 

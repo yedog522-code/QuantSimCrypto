@@ -57,8 +57,9 @@ class BrokerAdapter(ABC):
 
     @abstractmethod
     def place_order(self, symbol: str, side: str, qty: float,
-                    price: float | None = None, order_type: str = "limit") -> dict:
-        """下单。返回成交回执：
+                    price: float | None = None, order_type: str = "limit",
+                    direction: str = "long") -> dict:
+        """下单。direction: long 做多 / short 做空（默认 long）。返回成交回执：
 
             {"ok": True, "status": "filled", "filled_qty": 0.01,
              "filled_amount": 960.0, "price": 96000.0, "fee": 0.77,

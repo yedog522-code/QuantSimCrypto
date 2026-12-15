@@ -41,45 +41,69 @@ class Portfolio:
 
     def has_position(self, symbol: str) -> bool:
         pos = self.positions.get(symbol)
-        return bool(pos and pos.qty > 0)
+        return bool(pos and abs(pos.qty) > 1e-12)
 
     def update_prices(self, prices: dict[str, float]) -> None:
-        """用最新价刷新持仓市值，同时更新持仓期最高价（移动止损要用）。"""
+        """用最新价刷新持仓市值，同时更新持仓期最有利价格（移动止损要用）。
+
+        多头 peak 记最高价；空头 peak 记最低价（谷值）。
+        """
         for symbol, pos in self.positions.items():
             last = prices.get(symbol)
             if last:
-                pos.last = float(last)
-                if last > pos.peak:
-                    pos.peak = float(last)
+                last = float(last)
+                pos.last = last
+                if pos.qty < 0:
+                    pos.peak = min(pos.peak, last) if pos.peak > 0 else last
+                elif last > pos.peak:
+                    pos.peak = last
 
     @property
     def market_value(self) -> float:
+        # 带符号：多头为正、空头为负；多空相加即净持仓市值
         return sum(p.market_value for p in self.positions.values())
 
     @property
+    def long_value(self) -> float:
+        return sum(p.market_value for p in self.positions.values() if p.qty > 0)
+
+    @property
+    def short_value(self) -> float:
+        return sum(-p.market_value for p in self.positions.values() if p.qty < 0)
+
+    @property
+    def gross_value(self) -> float:
+        """总敞口 = Σ|持仓数量| × 最新价（多空绝对值之和）。"""
+        return sum(abs(p.market_value) for p in self.positions.values())
+
+    @property
     def total_asset(self) -> float:
-        # 口径与 SimMarket 的 /api/account 一致：可用 + 冻结 + 持仓市值 - 负债。
-        # 少了 frozen_cash，接入币交所后两边会差一笔挂单冻结资金；
-        # 少了 debt，杠杆借款会被算成「凭空多出来的钱」。
+        # 口径与 SimMarket 的 /api/account 一致：可用 + 冻结 + 净持仓市值 - 负债。
         return self.cash + self.frozen_cash + self.market_value - self.debt
 
     @property
     def margin_ratio(self) -> float | None:
-        """保证金率（%）= 权益 / 持仓市值 × 100；没有持仓时返回 None。"""
-        mv = self.market_value
-        if mv <= 0:
+        """保证金率（%）= 权益 / 总敞口 × 100；没有持仓时返回 None。"""
+        gross = self.gross_value
+        if gross <= 0:
             return None
-        return self.total_asset / mv * 100.0
+        return self.total_asset / gross * 100.0
+
+    def available_margin(self) -> float:
+        """可用保证金 = 权益 - 总敞口 / 杠杆（用于开新仓的保证金校验）。"""
+        lev = max(1.0, float(self.leverage or 1.0))
+        return max(0.0, self.total_asset - self.gross_value / lev)
 
     def is_liquidatable(self, maintenance_ratio: float) -> bool:
-        """权益是否跌破维持保证金线（低于持仓市值 × 维持保证金率）。"""
-        if self.debt <= 1e-9 or self.market_value <= 0 or maintenance_ratio <= 0:
+        """权益是否跌破维持保证金线（低于总敞口 × 维持保证金率）。"""
+        gross = self.gross_value
+        if gross <= 0 or maintenance_ratio <= 0:
             return False
-        return self.total_asset < self.market_value * maintenance_ratio - 1e-9
+        return self.total_asset < gross * maintenance_ratio - 1e-9
 
     @property
     def position_count(self) -> int:
-        return sum(1 for p in self.positions.values() if p.qty > 0)
+        return sum(1 for p in self.positions.values() if abs(p.qty) > 1e-12)
 
     # ------------------------------------------------------------ 交易
     def _repay_debt(self) -> float:
@@ -108,22 +132,25 @@ class Portfolio:
 
     def buy(self, symbol: str, qty: float, price: float, fee: float,
             name: str = "", ts: int = 0) -> bool:
-        """买入成交。成本按「含手续费摊薄」计算。
+        """开多 / 加多成交。成本按「含手续费摊薄」计算。
 
         杠杆规则（与 SimMarket 一致）：
-            自有保证金至少 = 名义金额 / 杠杆 + 手续费；
+            可用保证金至少 = 名义金额 / 杠杆 + 手续费；
             自有现金不够全额时差额自动借入，计入 debt。
-        1 倍杠杆时 borrow 恒为 0，行为与原来完全一致。
+        1 倍杠杆且无空头时 borrow 恒为 0，行为与原来完全一致。
         """
         qty = float(qty)
         price = float(price)
         if qty <= 0 or price <= 0:
             return False
+        pos = self.positions.get(symbol)
+        if pos and pos.qty < -1e-12:
+            return False                      # 持空不能直接开多，需先平空
         notional = price * qty
         cost = notional + fee
         leverage = max(1.0, float(self.leverage or 1.0))
         own_margin = notional / leverage + fee
-        if own_margin > self.cash + 1e-6:
+        if own_margin > self.available_margin() + 1e-6:
             return False
         # 自有现金不够全额时，差额自动借入
         borrow = max(0.0, cost - self.cash)
@@ -136,7 +163,6 @@ class Portfolio:
         self.trade_count += 1
         self.fill_count += 1
 
-        pos = self.positions.get(symbol)
         if pos and pos.qty > 0:
             total_qty = pos.qty + qty
             pos.avg_cost = (pos.cost_value + cost) / total_qty
@@ -176,6 +202,71 @@ class Portfolio:
         if pos.qty <= 1e-12:
             self.positions.pop(symbol, None)
         # 卖出回款先还杠杆借款（不改变权益，只减少后续利息）
+        self._repay_debt()
+        return True
+
+    def open_short(self, symbol: str, qty: float, price: float, fee: float,
+                   name: str = "", ts: int = 0) -> bool:
+        """开空 / 加空成交：卖出借来的币，回款入账，持仓记为负数。
+
+        保证金校验与 SimMarket 一致：可用保证金 ≥ 名义/杠杆 + 手续费。
+        空头不借 USDT，所以不产生 debt；盈亏在平空时结算。
+        """
+        qty = float(qty)
+        price = float(price)
+        if qty <= 0 or price <= 0:
+            return False
+        pos = self.positions.get(symbol)
+        if pos and pos.qty > 1e-12:
+            return False                      # 持多不能直接开空，需先平多
+        notional = price * qty
+        leverage = max(1.0, float(self.leverage or 1.0))
+        own_margin = notional / leverage + fee
+        if own_margin > self.available_margin() + 1e-6:
+            return False
+
+        self.cash += notional - fee
+        self.total_fee += fee
+        self.trade_count += 1
+        self.fill_count += 1
+
+        if pos and pos.qty < -1e-12:
+            old_abs = abs(pos.qty)
+            new_abs = old_abs + qty
+            pos.avg_cost = (pos.avg_cost * old_abs + price * qty) / new_abs
+            pos.qty = -new_abs
+            pos.last = price
+            pos.peak = min(pos.peak, price) if pos.peak > 0 else price
+            if name:
+                pos.name = name
+        else:
+            self.positions[symbol] = Position(
+                symbol=symbol, name=name, qty=-qty, avg_cost=price,
+                last=price, peak=price, opened_at=ts or 0,
+            )
+        self._repay_debt()
+        return True
+
+    def cover(self, symbol: str, qty: float, price: float, fee: float) -> bool:
+        """平空 / 减空：用现金买回，按 (开空均价 - 买回价) 结算已实现盈亏。"""
+        pos = self.positions.get(symbol)
+        if not pos or pos.qty >= -1e-12:
+            return False
+        qty = float(min(qty, abs(pos.qty)))
+        if qty <= 0:
+            return False
+        cost = price * qty + fee
+        if cost > self.cash + 1e-6:
+            return False
+        self.realized_pnl += (pos.avg_cost - price) * qty - fee
+        self.cash -= cost
+        self.total_fee += fee
+        self.trade_count += 1
+        self.fill_count += 1
+        pos.qty += qty
+        pos.last = price
+        if abs(pos.qty) <= 1e-12:
+            self.positions.pop(symbol, None)
         self._repay_debt()
         return True
 
@@ -226,15 +317,20 @@ class Portfolio:
                 continue
             symbol = str(item.get("symbol") or "").strip()
             qty = safe_float(item.get("qty"))
-            if not symbol or qty <= 0:
+            if not symbol or abs(qty) <= 1e-12:
                 continue
             old = self.positions.get(symbol)
             avg_cost = safe_float(item.get("avg_cost"))
             last = safe_float(item.get("last")) or avg_cost
-            # 交易所不给 peak（它不管移动止损），沿用本地记过的最高价，
-            # 否则每次对账都会把「持仓期最高价」冲掉，移动止损就失效了
-            peak = max(safe_float(item.get("peak")), last, avg_cost,
-                       old.peak if old else 0.0)
+            # 交易所不给 peak（它不管移动止损），沿用本地记过的极值，
+            # 否则每次对账都会把「持仓期最高/最低价」冲掉，移动止损就失效了
+            old_peak = old.peak if (old and (old.qty < 0) == (qty < 0)) else 0.0
+            if qty > 0:
+                peak = max(safe_float(item.get("peak")), last, avg_cost, old_peak)
+            else:
+                candidates = [v for v in (safe_float(item.get("peak")), last,
+                                          avg_cost, old_peak) if v > 0]
+                peak = min(candidates) if candidates else last
             merged[symbol] = Position(
                 symbol=symbol,
                 name=str(item.get("name") or (old.name if old else "")),
@@ -275,7 +371,7 @@ class Portfolio:
                 "last": p.last,
                 "peak": p.peak,
                 "opened_at": int(p.opened_at or 0),
-            } for p in self.positions.values() if p.qty > 0],
+            } for p in self.positions.values() if abs(p.qty) > 1e-12],
         }
 
     @classmethod
@@ -311,11 +407,16 @@ class Portfolio:
                 continue
             symbol = str(item.get("symbol") or "").strip()
             qty = safe_float(item.get("qty"))
-            if not symbol or qty <= 0:
+            if not symbol or abs(qty) <= 1e-12:
                 continue
             avg_cost = safe_float(item.get("avg_cost"))
             last = safe_float(item.get("last")) or avg_cost
-            peak = max(safe_float(item.get("peak")), last, avg_cost)
+            raw_peak = safe_float(item.get("peak"))
+            if qty > 0:
+                peak = max(raw_peak, last, avg_cost)
+            else:
+                candidates = [v for v in (raw_peak, last, avg_cost) if v > 0]
+                peak = min(candidates) if candidates else last
             pf.positions[symbol] = Position(
                 symbol=symbol,
                 name=str(item.get("name") or ""),
@@ -329,14 +430,21 @@ class Portfolio:
 
     # ------------------------------------------------------------ 输出
     def snapshot(self) -> dict:
-        positions = [p.to_dict() for p in self.positions.values() if p.qty > 0]
-        positions.sort(key=lambda x: -x["market_value"])
+        positions = [p.to_dict() for p in self.positions.values() if abs(p.qty) > 1e-12]
+        positions.sort(key=lambda x: -abs(x["market_value"]))
         total = self.total_asset
         total_pnl = total - self.initial_capital
+        long_value = round(self.long_value, 2)
+        short_value = round(self.short_value, 2)
+        gross_value = round(self.gross_value, 2)
+        available = self.available_margin()
         return {
             "cash": round(self.cash, 2),
             "frozen_cash": round(self.frozen_cash, 2),
             "market_value": round(self.market_value, 2),
+            "long_value": long_value,
+            "short_value": short_value,
+            "gross_value": gross_value,
             "total_asset": round(total, 2),
             "initial_capital": round(self.initial_capital, 2),
             "total_pnl": round(total_pnl, 2),
@@ -350,7 +458,8 @@ class Portfolio:
             "total_interest": round(self.total_interest, 4),
             "margin_ratio": round(self.margin_ratio, 2)
             if self.margin_ratio is not None else None,
-            "buying_power": round(max(0.0, self.cash) * self.leverage, 2),
+            "available_margin": round(available, 2),
+            "buying_power": round(available * self.leverage, 2),
             "position_count": self.position_count,
             "trade_count": self.trade_count,
             "fill_count": self.fill_count,

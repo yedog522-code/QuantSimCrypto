@@ -37,6 +37,8 @@ class RsiReversionStrategy(Strategy):
         {"key": "trend_tolerance_pct", "label": "跌破容忍度(%)", "type": "float",
          "default": 4.0, "min": 0.0, "max": 20.0, "step": 0.5,
          "help": "价格可低于长期均线多少仍算趋势未坏"},
+        {"key": "allow_short", "label": "允许做空", "type": "bool", "default": False,
+         "help": "开启后：RSI 进入超买区且空仓时开空，回落超卖区时平空"},
     ]
 
     @property
@@ -82,24 +84,35 @@ class RsiReversionStrategy(Strategy):
         cur, prev = rsi[i], rsi[i - 1]
         price = bars[i].close
 
-        # ---- 买入：RSI 从超卖区向上拐头 ----
-        if position is None and prev <= oversold <= cur:
-            if not self._trend_ok(symbol, bars, closes, i):
-                return None  # 大趋势已经走坏，放弃这次抄底
+        # ---- 超卖回升：空仓开多 / 持空平空 ----
+        if prev <= oversold <= cur:
             depth = max(0.0, oversold - min(prev, cur))
             score = 52 + min(28.0, depth * 3 + (oversold - cur) * 1.5)
-            return self._make(symbol, "buy", score,
-                              f"RSI 从超卖区回升：{prev:.1f} → {cur:.1f}"
-                              f"（超卖线 {oversold:.0f}），短期跌过头",
-                              price, self.key)
+            if position is None:
+                if not self._trend_ok(symbol, bars, closes, i):
+                    return None  # 大趋势已经走坏，放弃这次抄底
+                return self._make(symbol, "buy", score,
+                                  f"RSI 从超卖区回升：{prev:.1f} → {cur:.1f}"
+                                  f"（超卖线 {oversold:.0f}），短期跌过头",
+                                  price, self.key)
+            if position.get("direction") == "short":
+                return self._make(symbol, "cover", 64,
+                                  f"RSI 从超卖区回升：{prev:.1f} → {cur:.1f}，空头止盈离场",
+                                  price, self.key)
 
-        # ---- 卖出：RSI 进入超买区 ----
-        if position and cur >= overbought and prev < overbought:
+        # ---- 超买：持多平多 / 空仓且允许做空则开空 ----
+        if cur >= overbought and prev < overbought:
             score = 60 + min(20.0, (cur - overbought) * 2)
-            return self._make(symbol, "sell", score,
-                              f"RSI 进入超买区：{prev:.1f} → {cur:.1f}"
-                              f"（超买线 {overbought:.0f}），短期涨过头",
-                              price, self.key)
+            if position and position.get("direction") == "long":
+                return self._make(symbol, "sell", score,
+                                  f"RSI 进入超买区：{prev:.1f} → {cur:.1f}"
+                                  f"（超买线 {overbought:.0f}），短期涨过头",
+                                  price, self.key)
+            if position is None and bool(self.get("allow_short", False)):
+                return self._make(symbol, "short", 58,
+                                  f"RSI 进入超买区：{prev:.1f} → {cur:.1f}"
+                                  f"（超买线 {overbought:.0f}），尝试做空",
+                                  price, self.key)
 
         return None
 

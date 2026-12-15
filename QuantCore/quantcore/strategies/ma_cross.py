@@ -36,6 +36,8 @@ class MaCrossStrategy(Strategy):
          "min": 0.0, "max": 5.0, "step": 0.1, "help": "两线距离小于该值时视为粘合，不发信号"},
         {"key": "trend_ma", "label": "趋势过滤均线", "type": "int", "default": 120,
          "min": 0, "max": 500, "step": 10, "help": "填 0 表示不过滤；大于 0 时只在价格站上该均线才买入"},
+        {"key": "allow_short", "label": "允许做空", "type": "bool", "default": False,
+         "help": "开启后：死叉且空仓时开空，金叉时平空；关闭则只做多"},
     ]
 
     @property
@@ -65,26 +67,39 @@ class MaCrossStrategy(Strategy):
         min_gap = float(self.get("min_gap_pct", 0.3))
         price = bars[i].close
 
-        # ---- 买入：金叉 ----
+        # ---- 金叉：空仓开多 / 持空平空 ----
         if ta.cross_up(fast, slow, i) and gap_pct >= min_gap:
             trend_n = int(self.get("trend_ma", 120))
-            if trend_n > 0:
+            if trend_n > 0 and (not position or position.get("direction") == "long"):
                 trend = self._memo(symbol, bars, f"sma{trend_n}",
                                    lambda: ta.sma(closes, trend_n))
                 if trend[i] is None or price < trend[i]:
                     return None  # 大趋势向下，不接飞刀
             score = 55 + min(25.0, gap_pct * 6)
-            return self._make(symbol, "buy", score,
-                              f"金叉：MA{fast_n}({fmt_price(fast[i])}) 上穿 "
-                              f"MA{slow_n}({fmt_price(slow[i])})，间距 {gap_pct:.2f}%",
-                              price, self.key)
+            if position is None:
+                return self._make(symbol, "buy", score,
+                                  f"金叉：MA{fast_n}({fmt_price(fast[i])}) 上穿 "
+                                  f"MA{slow_n}({fmt_price(slow[i])})，间距 {gap_pct:.2f}%",
+                                  price, self.key)
+            if position.get("direction") == "short":
+                return self._make(symbol, "cover", 72,
+                                  f"金叉平空：MA{fast_n}({fmt_price(fast[i])}) 上穿 "
+                                  f"MA{slow_n}({fmt_price(slow[i])})，空头离场",
+                                  price, self.key)
+            return None
 
-        # ---- 卖出：死叉 ----
-        if position and ta.cross_down(fast, slow, i):
-            return self._make(symbol, "sell", 70,
-                              f"死叉：MA{fast_n}({fmt_price(fast[i])}) 下穿 "
-                              f"MA{slow_n}({fmt_price(slow[i])})，趋势转弱",
-                              price, self.key)
+        # ---- 死叉：持多平多 / 空仓且允许做空则开空 ----
+        if ta.cross_down(fast, slow, i):
+            if position and position.get("direction") == "long":
+                return self._make(symbol, "sell", 70,
+                                  f"死叉：MA{fast_n}({fmt_price(fast[i])}) 下穿 "
+                                  f"MA{slow_n}({fmt_price(slow[i])})，趋势转弱",
+                                  price, self.key)
+            if position is None and bool(self.get("allow_short", False)):
+                return self._make(symbol, "short", 66,
+                                  f"死叉做空：MA{fast_n}({fmt_price(fast[i])}) 下穿 "
+                                  f"MA{slow_n}({fmt_price(slow[i])})，趋势转弱",
+                                  price, self.key)
 
         return None
 

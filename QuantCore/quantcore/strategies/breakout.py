@@ -38,6 +38,8 @@ class BreakoutStrategy(Strategy):
         {"key": "min_breakout_pct", "label": "最小突破幅度(%)", "type": "float",
          "default": 0.5, "min": 0.0, "max": 5.0, "step": 0.1,
          "help": "超出前高不到该幅度视为假突破，不买"},
+        {"key": "allow_short", "label": "允许做空", "type": "bool", "default": False,
+         "help": "开启后：跌破 M 根新低且空仓时开空，重新突破高点时平空"},
     ]
 
     @property
@@ -60,34 +62,45 @@ class BreakoutStrategy(Strategy):
         window_high = max(b.high for b in bars[i - entry_n:i])
         window_low = min(b.low for b in bars[i - exit_n:i])
 
-        # ---- 买入：突破前 N 根最高 ----
+        # ---- 突破前 N 根最高：空仓开多 / 持空平空 ----
         min_break = float(self.get("min_breakout_pct", 0.5))
-        if position is None and price > window_high:
+        if price > window_high:
             excess = (price / window_high - 1) * 100 if window_high else 0.0
-            if excess < min_break:
-                return None  # 刚蹭到前高，多半是假突破
-            score = 58 + min(27.0, excess * 8)
+            if position is None:
+                if excess < min_break:
+                    return None  # 刚蹭到前高，多半是假突破
+                score = 58 + min(27.0, excess * 8)
+                stop_hint = ""
+                atr_n = int(self.get("atr_period", 14))
+                closes, highs, lows = self._ohlc(symbol, bars)
+                atr_series = self._memo(
+                    symbol, bars, f"atr{atr_n}",
+                    lambda: ta.atr(highs, lows, closes, atr_n))
+                if atr_series[i]:
+                    stop_price = price - atr_series[i] * float(self.get("atr_mult", 2.0))
+                    stop_hint = f"，参考止损 {fmt_price(max(1e-8, stop_price))}"
+                return self._make(symbol, "buy", score,
+                                  f"突破 {entry_n} 根新高 {fmt_price(window_high)}，"
+                                  f"现价 {fmt_price(price)}（超出 {excess:.2f}%）{stop_hint}",
+                                  price, self.key)
+            if position.get("direction") == "short":
+                return self._make(symbol, "cover", 72,
+                                  f"突破 {entry_n} 根新高 {fmt_price(window_high)}，"
+                                  f"空头止损离场",
+                                  price, self.key)
 
-            stop_hint = ""
-            atr_n = int(self.get("atr_period", 14))
-            closes, highs, lows = self._ohlc(symbol, bars)
-            atr_series = self._memo(
-                symbol, bars, f"atr{atr_n}",
-                lambda: ta.atr(highs, lows, closes, atr_n))
-            if atr_series[i]:
-                stop_price = price - atr_series[i] * float(self.get("atr_mult", 2.0))
-                stop_hint = f"，参考止损 {fmt_price(max(1e-8, stop_price))}"
-
-            return self._make(symbol, "buy", score,
-                              f"突破 {entry_n} 根新高 {fmt_price(window_high)}，"
-                              f"现价 {fmt_price(price)}（超出 {excess:.2f}%）{stop_hint}",
-                              price, self.key)
-
-        # ---- 卖出：跌破前 M 根最低 ----
-        if position and price < window_low:
-            return self._make(symbol, "sell", 72,
-                              f"跌破 {exit_n} 根新低 {fmt_price(window_low)}，现价 {fmt_price(price)}，趋势结束",
-                              price, self.key)
+        # ---- 跌破前 M 根最低：持多平多 / 空仓且允许做空则开空 ----
+        if price < window_low:
+            if position and position.get("direction") == "long":
+                return self._make(symbol, "sell", 72,
+                                  f"跌破 {exit_n} 根新低 {fmt_price(window_low)}，"
+                                  f"现价 {fmt_price(price)}，趋势结束",
+                                  price, self.key)
+            if position is None and bool(self.get("allow_short", False)):
+                return self._make(symbol, "short", 68,
+                                  f"跌破 {exit_n} 根新低 {fmt_price(window_low)}，"
+                                  f"现价 {fmt_price(price)}，顺势做空",
+                                  price, self.key)
 
         return None
 

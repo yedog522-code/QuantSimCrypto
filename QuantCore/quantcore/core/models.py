@@ -98,7 +98,7 @@ class Quote:
 class Signal:
     """策略产生的交易信号。
 
-    action: 'buy' 买入 / 'sell' 卖出
+    action: 'buy' 开多 / 'sell' 平多 / 'short' 开空 / 'cover' 平空
     score:  0~100 的信号强度，用于全自动模式下的排序选币
     reason: 给用户看的中文说明，前端会原样展示
     """
@@ -126,7 +126,11 @@ class Signal:
 class Position:
     """一笔持仓。avg_cost 为摊薄后的持仓成本（含买入手续费）。
 
-    peak 记录持仓期间的最高价，用于移动止损（trailing stop）。
+    qty 带符号：正数 = 多头（做多），负数 = 空头（做空）。
+    空头的 avg_cost 是开空均价（卖出价），盈亏 = (avg_cost - last) * |qty|。
+
+    peak 记录持仓期间最有利的价格：多头是最高价，空头是最低价（谷值），
+    用于移动止损（trailing stop）。
     币圈趋势一旦起来很猛，回撤也猛，固定止损经常「刚被扫掉就反弹」，
     移动止损是更贴合这个市场的保护方式。
     """
@@ -139,16 +143,26 @@ class Position:
     opened_at: int = field(default_factory=now_ts)
 
     @property
+    def direction(self) -> str:
+        return "short" if self.qty < 0 else "long"
+
+    @property
+    def abs_qty(self) -> float:
+        return abs(self.qty)
+
+    @property
     def market_value(self) -> float:
+        # 空头为负数（负债市值），多空相加即账户净持仓市值
         return self.last * self.qty
 
     @property
     def cost_value(self) -> float:
-        return self.avg_cost * self.qty
+        return self.avg_cost * abs(self.qty)
 
     @property
     def pnl(self) -> float:
-        return self.market_value - self.cost_value
+        # 多空通用：(现价 - 成本) × 带符号数量
+        return (self.last - self.avg_cost) * self.qty
 
     @property
     def pnl_pct(self) -> float:
@@ -160,7 +174,9 @@ class Position:
         return {
             "symbol": self.symbol,
             "name": self.name,
+            "direction": self.direction,
             "qty": _q(self.qty),
+            "abs_qty": _q(abs(self.qty)),
             "avg_cost": round(self.avg_cost, 6),
             "last": round(self.last, 6),
             "peak": round(self.peak, 6),
@@ -218,6 +234,7 @@ class Order:
     symbol: str
     name: str = ""
     side: str = "buy"          # buy / sell
+    direction: str = "long"    # long 做多 | short 做空
     qty: float = 0.0
     price: float = 0.0         # 限价；市价单记 0
     order_type: str = "limit"  # limit / market
@@ -244,6 +261,7 @@ class Order:
             "symbol": self.symbol,
             "name": self.name,
             "side": self.side,
+            "direction": self.direction,
             "qty": _q(self.qty),
             "price": round(self.price, 6),
             "order_type": self.order_type,

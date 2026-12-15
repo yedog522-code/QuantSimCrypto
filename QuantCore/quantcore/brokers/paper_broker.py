@@ -121,7 +121,8 @@ class PaperBroker(BrokerAdapter):
         return []
 
     def place_order(self, symbol: str, side: str, qty: float,
-                    price: float | None = None, order_type: str = "limit") -> dict:
+                    price: float | None = None, order_type: str = "limit",
+                    direction: str = "long") -> dict:
         qty = safe_float(qty)
         if qty <= 0:
             raise BrokerError("bad_qty", "委托数量必须大于 0")

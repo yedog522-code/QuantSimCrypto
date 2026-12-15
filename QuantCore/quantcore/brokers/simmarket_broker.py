@@ -67,10 +67,12 @@ class SimMarketBroker(BrokerAdapter):
 
     # ------------------------------------------------------------ 下单
     def place_order(self, symbol: str, side: str, qty: float,
-                    price: float | None = None, order_type: str = "limit") -> dict:
+                    price: float | None = None, order_type: str = "limit",
+                    direction: str = "long") -> dict:
         payload = {
             "symbol": symbol,
             "side": side,
+            "direction": "short" if direction == "short" else "long",
             "type": "market" if order_type == "market" else "limit",
             "qty": safe_float(qty),
         }
@@ -115,6 +117,7 @@ class SimMarketBroker(BrokerAdapter):
                 "id": str(order.get("id") or ""),
                 "symbol": order.get("symbol"),
                 "side": order.get("side"),
+                "direction": order.get("direction") or "long",
                 "status": _map_status(order.get("status")),
                 "filled_qty": safe_float(order.get("filled_qty")),
                 "avg_fill_price": safe_float(order.get("avg_fill_price")),

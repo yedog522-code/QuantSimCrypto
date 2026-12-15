@@ -103,7 +103,9 @@ class BacktestEngine:
 
             # ---------- 2. 执行上一根排队的信号（开盘成交） ----------
             sells = [s for s in pending if s.action == "sell"]
+            covers = [s for s in pending if s.action == "cover"]
             buys = [s for s in pending if s.action == "buy"]
+            shorts = [s for s in pending if s.action == "short"]
             pending = []
 
             for sig in sells:
@@ -112,6 +114,13 @@ class BacktestEngine:
                 if price > 0 and qty > 0:
                     self._do_sell(portfolio, sig.symbol, qty, price,
                                   sig.reason, trades, names, ts)
+
+            for sig in covers:
+                price = opens.get(sig.symbol, 0.0)
+                qty = self.risk.plan_cover(portfolio, sig.symbol, 1.0)
+                if price > 0 and qty > 0:
+                    self._do_cover(portfolio, sig.symbol, qty, price,
+                                   sig.reason, trades, names, ts)
 
             if not halted_today:
                 for sig in self.risk.rank_buys(buys):
@@ -124,38 +133,61 @@ class BacktestEngine:
                     self._do_buy(portfolio, sig.symbol, qty, price,
                                  sig.reason, trades, names, ts, strategy.key)
 
-            # ---------- 3. 盘中止损 / 止盈（用当根 high / low 判断） ----------
+                for sig in self.risk.rank_shorts(shorts):
+                    price = opens.get(sig.symbol, 0.0)
+                    if price <= 0:
+                        continue
+                    qty, _note = self.risk.plan_short(portfolio, sig, price)
+                    if qty <= 0:
+                        continue
+                    self._do_short(portfolio, sig.symbol, qty, price,
+                                   sig.reason, trades, names, ts, strategy.key)
+
+            # ---------- 3. 盘中止损 / 止盈（用当根 high / low 判断，多空通用） ----------
             for trig in self.risk.check_stops(portfolio):
                 bar = bars_now.get(trig["symbol"])
                 if not bar or trig["qty"] <= 0:
                     continue
                 price = self._stop_fill_price(trig, bar, portfolio)
                 if price > 0:
-                    self._do_sell(portfolio, trig["symbol"], trig["qty"], price,
-                                  trig["reason"], trades, names, ts)
+                    if trig.get("direction") == "short":
+                        self._do_cover(portfolio, trig["symbol"], trig["qty"], price,
+                                       trig["reason"], trades, names, ts)
+                    else:
+                        self._do_sell(portfolio, trig["symbol"], trig["qty"], price,
+                                      trig["reason"], trades, names, ts)
 
-            # ---------- 4. 收盘价重估 + 更新持仓最高价 ----------
+            # ---------- 4. 收盘价重估 + 更新持仓极值 ----------
             closes: dict[str, float] = {}
             for sym, bar in bars_now.items():
                 closes[sym] = bar.close
                 last_close[sym] = bar.close
             portfolio.update_prices({**last_close, **closes})
-            # 用最高价更新峰值，供移动止损使用（下一根才生效，避免同根内先后顺序歧义）
+            # 用最高/最低价更新极值，供移动止损使用（下一根才生效，避免同根内先后顺序歧义）
             for sym, bar in bars_now.items():
                 pos = portfolio.position(sym)
-                if pos and bar.high > pos.peak:
+                if not pos:
+                    continue
+                if pos.qty < 0:
+                    if pos.peak <= 0 or bar.low < pos.peak:
+                        pos.peak = bar.low
+                elif bar.high > pos.peak:
                     pos.peak = bar.high
 
-            # ---------- 4.5 维持保证金检查：跌破强平线就全部平仓 ----------
+            # ---------- 4.5 维持保证金检查：跌破强平线就全部平仓（多空都平） ----------
             if portfolio.is_liquidatable(self.maintenance_ratio):
                 for sym in list(portfolio.positions.keys()):
                     pos = portfolio.position(sym)
                     bar = bars_now.get(sym)
                     price = bar.close if bar else last_close.get(sym, 0.0)
-                    if not pos or pos.qty <= 0 or price <= 0:
+                    if not pos or abs(pos.qty) <= 1e-12 or price <= 0:
                         continue
-                    self._do_sell(portfolio, sym, pos.qty, price,
-                                  "保证金不足，强制平仓", trades, names, ts)
+                    if pos.qty > 0:
+                        self._do_sell(portfolio, sym, pos.qty, price,
+                                      "保证金不足，强制平仓", trades, names, ts)
+                    else:
+                        self._do_cover(portfolio, sym, abs(pos.qty), price,
+                                       "保证金不足，强制平仓", trades, names, ts)
                 liquidated_count += 1
                 halted_today = True
 
@@ -181,8 +213,10 @@ class BacktestEngine:
                     continue
                 pos = portfolio.position(sym)
                 pos_view = None
-                if pos and pos.qty > 0:
-                    pos_view = {"qty": pos.qty, "avg_cost": pos.avg_cost,
+                if pos and abs(pos.qty) > 1e-12:
+                    pos_view = {"qty": pos.qty, "abs_qty": abs(pos.qty),
+                                "direction": pos.direction,
+                                "avg_cost": pos.avg_cost,
                                 "pnl_pct": pos.pnl_pct}
                 try:
                     sig = strategy.evaluate(sym, bars, pos_view, index=idx)
@@ -190,9 +224,14 @@ class BacktestEngine:
                     continue  # 单个币种算错不影响整体回测
                 if not sig:
                     continue
-                if sig.action == "sell" and pos_view:
+                action = (sig.action or "").lower()
+                if action == "sell" and pos_view and pos_view["direction"] == "long":
                     pending.append(sig)
-                elif sig.action == "buy" and not pos_view:
+                elif action == "cover" and pos_view and pos_view["direction"] == "short":
+                    pending.append(sig)
+                elif action == "buy" and not pos_view:
+                    pending.append(sig)
+                elif action == "short" and not pos_view:
                     pending.append(sig)
 
         benchmark = self._benchmark(bars_map, index_of, all_ts, capital)
@@ -226,18 +265,34 @@ class BacktestEngine:
         pos = portfolio.position(trig["symbol"])
         if not pos:
             return 0.0
+        is_short = trig.get("direction") == "short"
         kind = trig.get("kind")
         if kind == "stop_loss":
+            if is_short:
+                level = pos.avg_cost * (1 + self.risk.stop_loss_pct)
+                if bar.high < level:
+                    return 0.0
+                return max(bar.open, level)
             level = pos.avg_cost * (1 - self.risk.stop_loss_pct)
             if bar.low > level:
                 return 0.0
             return min(bar.open, level)
         if kind == "take_profit":
+            if is_short:
+                level = pos.avg_cost * (1 - self.risk.take_profit_pct)
+                if bar.low > level:
+                    return 0.0
+                return min(bar.open, level)
             level = pos.avg_cost * (1 + self.risk.take_profit_pct)
             if bar.high < level:
                 return 0.0
             return max(bar.open, level)
         if kind == "trailing_stop":
+            if is_short:
+                level = pos.peak * (1 + self.risk.trailing_stop_pct)
+                if bar.high < level:
+                    return 0.0
+                return max(bar.open, level)
             level = pos.peak * (1 - self.risk.trailing_stop_pct)
             if bar.low > level:
                 return 0.0
@@ -258,6 +313,7 @@ class BacktestEngine:
                 "symbol": symbol,
                 "name": names.get(symbol, ""),
                 "side": "buy",
+                "direction": "long",
                 "qty": round(qty, 8),
                 "price": round(fill, 6),
                 "amount": round(amount, 2),
@@ -284,6 +340,59 @@ class BacktestEngine:
                 "symbol": symbol,
                 "name": names.get(symbol, ""),
                 "side": "sell",
+                "direction": "long",
+                "qty": round(qty, 8),
+                "price": round(fill, 6),
+                "amount": round(amount, 2),
+                "fee": round(fee, 4),
+                "pnl": pnl,
+                "reason": reason,
+                "strategy": "",
+            })
+
+    def _do_short(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
+                  reason: str, trades: list, names: dict, ts: int,
+                  strategy_key: str) -> None:
+        """开空成交记录。"""
+        fill = apply_slippage(price, "sell", self.fee_conf)
+        amount = fill * qty
+        fee = calc_fee(amount, "sell", self.fee_conf, "taker")
+        if portfolio.open_short(symbol, qty, fill, fee, names.get(symbol, ""), ts):
+            trades.append({
+                "ts": ts,
+                "date": ts_to_str(ts),
+                "symbol": symbol,
+                "name": names.get(symbol, ""),
+                "side": "short",
+                "direction": "short",
+                "qty": round(qty, 8),
+                "price": round(fill, 6),
+                "amount": round(amount, 2),
+                "fee": round(fee, 4),
+                "pnl": 0.0,
+                "reason": reason,
+                "strategy": strategy_key,
+            })
+
+    def _do_cover(self, portfolio: Portfolio, symbol: str, qty: float, price: float,
+                  reason: str, trades: list, names: dict, ts: int) -> None:
+        """平空成交记录（买回）。"""
+        pos = portfolio.position(symbol)
+        if not pos or pos.qty >= -1e-12:
+            return
+        avg_cost = pos.avg_cost
+        fill = apply_slippage(price, "buy", self.fee_conf)
+        amount = fill * qty
+        fee = calc_fee(amount, "buy", self.fee_conf, "taker")
+        pnl = round((avg_cost - fill) * qty - fee, 2)
+        if portfolio.cover(symbol, qty, fill, fee):
+            trades.append({
+                "ts": ts,
+                "date": ts_to_str(ts),
+                "symbol": symbol,
+                "name": names.get(symbol, ""),
+                "side": "cover",
+                "direction": "short",
                 "qty": round(qty, 8),
                 "price": round(fill, 6),
                 "amount": round(amount, 2),
