@@ -8,9 +8,9 @@
 
   "leverage": {
     "default": 1.0,
-    "max": 10.0,
+    "max": 100.0,
     "borrow_rate_daily": 0.0005,
-    "maintenance_ratio": 0.05
+    "maintenance_ratio": 0.005
   },
 
   "data": {

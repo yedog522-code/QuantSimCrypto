@@ -32,9 +32,9 @@
     editingKey: '',
     capitalTouched: false,   // 用户是否手动改过「初始资金」输入框
     leverage: 1,             // 当前选择的杠杆倍数
-    leverageMax: 10,
+    leverageMax: 100,
     leverageTouched: false,  // 用户是否手动改过杠杆（运行中/恢复时不再覆盖）
-    leverageConf: { default: 1, max: 10, borrow_rate_daily: 0.0005, maintenance_ratio: 0.05 },
+    leverageConf: { default: 1, max: 100, borrow_rate_daily: 0.0005, maintenance_ratio: 0.005 },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -170,7 +170,7 @@
       S.catalog = cat;
       if (st.leverage_config) {
         S.leverageConf = st.leverage_config;
-        S.leverageMax = Number(st.leverage_config.max || 10);
+        S.leverageMax = Number(st.leverage_config.max || 100);
         S.leverage = Math.min(S.leverageMax,
           Math.max(1, Number(st.leverage_config.default || 1)));
       }
@@ -338,7 +338,7 @@
 
   // ============================================================ 杠杆
   function renderLeverage() {
-    const max = S.leverageMax || 10;
+    const max = S.leverageMax || 100;
     document.querySelectorAll('#leveragePick .lev-btn').forEach((btn) => {
       const lev = Number(btn.dataset.lev);
       btn.classList.toggle('hidden', lev > max);
@@ -356,7 +356,7 @@
   }
 
   function setLeverage(value, silent) {
-    const max = S.leverageMax || 10;
+    const max = S.leverageMax || 100;
     const lev = Math.max(1, Math.min(max, Number(value) || 1));
     S.leverage = lev;
     renderLeverage();

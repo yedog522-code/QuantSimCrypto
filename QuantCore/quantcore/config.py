@@ -36,12 +36,13 @@ DEFAULT_CONFIG: dict = {
     # 默认 1 倍 = 不加杠杆，行为与原来完全一致。
     # 杠杆放大「可用购买力」与名义仓位上限（风控比例本身不变），
     # 借款按日计息，权益/持仓市值低于维持保证金率时强制平仓。
+    # 最高 100 倍；维持保证金率默认 0.5%（100 倍满仓时初始保证金率 1%，留 2 倍缓冲）。
     # 接 SimMarket 时以交易所账户的杠杆为准（启动会话前会自动同步）。
     "leverage": {
         "default": 1.0,              # 默认杠杆倍数
-        "max": 10.0,                 # 允许的最大杠杆倍数
+        "max": 100.0,                # 允许的最大杠杆倍数（受维持保证金率约束，见 leverage_conf）
         "borrow_rate_daily": 0.0005,  # 借款日利率（0.05%/天，年化约 18.25%）
-        "maintenance_ratio": 0.05,    # 维持保证金率：权益/持仓市值低于该值强制平仓
+        "maintenance_ratio": 0.005,   # 维持保证金率：权益/持仓市值低于该值强制平仓
     },
 
     # ---------------- 行情数据源 ----------------
@@ -196,15 +197,20 @@ def leverage_conf(cfg: dict | None) -> dict:
     """读取杠杆配置并做边界兜底，避免配置文件写错把系统带崩。
 
     - max 夹在 1 ~ 100 之间
-    - default 夹在 1 ~ max 之间
     - borrow_rate_daily / maintenance_ratio 不允许为负
+    - 有效 max 再受维持保证金率约束：初始保证金率 1/杠杆 至少是维持线的 2 倍
+      （默认维持 0.5% → 最高 100 倍；若改成 5% → 自动收紧到 10 倍，避免开仓即强平）
+    - default 夹在 1 ~ 有效 max 之间
     """
     raw = (cfg or {}).get("leverage") or {}
-    max_lev = max(1.0, min(100.0, _num(raw.get("max"), 10.0)))
+    rate = max(0.0, _num(raw.get("borrow_rate_daily"), 0.0005))
+    maint = max(0.0, min(0.5, _num(raw.get("maintenance_ratio"), 0.005)))
+    max_lev = max(1.0, min(100.0, _num(raw.get("max"), 100.0)))
+    if maint > 0:
+        max_lev = min(max_lev, 1.0 / (2.0 * maint))
+    max_lev = max(1.0, round(max_lev, 2))
     default = _num(raw.get("default"), 1.0)
     default = max(1.0, min(max_lev, default))
-    rate = max(0.0, _num(raw.get("borrow_rate_daily"), 0.0005))
-    maint = max(0.0, min(0.5, _num(raw.get("maintenance_ratio"), 0.05)))
     return {
         "default": round(default, 2),
         "max": round(max_lev, 2),

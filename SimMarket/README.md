@@ -104,7 +104,7 @@ python run.py
 | 手续费（挂单） | 0.04% |
 | 资金结算 | T+0，卖出立刻可用 |
 | 数量精度 | 8 位小数 |
-| 杠杆 | 账户级 1x ~ 10x（默认 1x = 不加杠杆） |
+| 杠杆 | 账户级 1x ~ 100x（默认 1x = 不加杠杆） |
 
 ### 冻结机制
 
@@ -120,19 +120,23 @@ python run.py
 
 ### 杠杆（保证金交易）
 
-账户卡片里可以把杠杆调到 1x ~ 10x（默认 1x，不借钱）：
+账户卡片里可以把杠杆调到 1x ~ 100x（默认 1x，不借钱）：
 
 - **买入**：自有保证金至少 = `名义金额 / 杠杆 + 手续费`，现金不够的部分自动借入，
   计入账户「负债」。只借差额，不买就不借、不付利息
 - **还款**：卖出回款、撤单释放冻结、成交找零，都会自动先用可用现金还债
 - **利息**：负债按虚拟时间计息，默认日利率 0.05%（年化约 18.25%），利息计入负债
-- **强平**：`权益 / 持仓市值` 低于维持保证金率 5% 时强制平仓
+- **强平**：`权益 / 持仓市值` 低于维持保证金率 0.5% 时强制平仓
   （撤单 → 按最新价市价卖出全部持仓 → 还款），并写入审计日志
 - **口径**：`总资产（权益）= 可用现金 + 挂单冻结 + 持仓市值 - 负债`，
   交易端 / 控制台 / 量化平台三处一致
 - **降杠杆**：有负债时若当前持仓占用的保证金超过新杠杆上限会被拒绝，需先减仓或还款
+- **有效上限保护**：`min(MAX_LEVERAGE, 1 ÷ (2 × 维持保证金率))`。
+  默认 0.5% → 最高 100 倍；若把维持线调高（如 5%），上限自动收紧到 10 倍，
+  避免一开仓就跌破强平线
 
-配置常量在 `backend/config.py`：`MAX_LEVERAGE / BORROW_RATE_DAILY / MAINTENANCE_MARGIN_RATIO`。
+配置常量在 `backend/config.py`：`MAX_LEVERAGE(100) / BORROW_RATE_DAILY(0.0005) /
+MAINTENANCE_MARGIN_RATIO(0.005)` 与 `effective_max_leverage()`。
 老数据库首次启动会自动补列（`leverage / debt / total_interest / last_interest_ts / debt`），
 不用删库。完整方案见 [`docs/LEVERAGE.md`](../docs/LEVERAGE.md)。
 
@@ -305,7 +309,7 @@ SQLite 单文件：`data/simmarket.db`。表结构见 `backend/schema.sql`。
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | GET | `/api/account` | 账户 + 持仓（含 `leverage / debt / total_interest / margin_ratio / buying_power`） |
-| POST | `/api/account/leverage` | 设置账户杠杆 `{leverage}`（1 ~ 10） |
+| POST | `/api/account/leverage` | 设置账户杠杆 `{leverage}`（1 ~ 100，受维持保证金率约束） |
 | POST | `/api/orders` | 下单 `{symbol, side, type, price, qty}` |
 | POST | `/api/orders/cancel` | 撤单 `{id}` |
 | GET | `/api/orders?limit=` | 委托列表 |

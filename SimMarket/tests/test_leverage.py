@@ -229,9 +229,10 @@ class LeverageTest(unittest.TestCase):
         # 价格没跌到维持保证金线：不强平
         self.assertEqual(self.trading.check_liquidations(self.market), [])
 
-        # 把价格打到「权益 = 0.98 × 5% × 市值」的位置（略低于维持保证金线）
+        # 把价格打到「权益 = 0.998 × 维持保证金率 × 市值」的位置（刚好跌破强平线，
+        # 留一点缓冲避免跳空穿仓；维持线越紧，能给的跳空幅度越小）
         trigger_mv = debt / (1 - config.MAINTENANCE_MARGIN_RATIO)
-        self.set_price("BTC/USDT", round(trigger_mv / qty * 0.98, 2))
+        self.set_price("BTC/USDT", round(trigger_mv / qty * 0.998, 2))
         results = self.trading.check_liquidations(self.market)
         # 同一价格下其它带杠杆持仓的测试账户也可能一起被强平，这里只核对本账户
         mine = [r for r in results if r["user_id"] == uid]
@@ -286,6 +287,41 @@ class LeverageTest(unittest.TestCase):
         self.assertIn("debt", snap_cols)
         db._ensure_columns(conn)          # 幂等：再跑一次不报错
         conn.close()
+
+    # ------------------------------------------------------------ 100 倍
+    def test_14_hundred_x_supported_without_instant_liquidation(self) -> None:
+        self.assertEqual(config.MAX_LEVERAGE, 100.0)
+        self.assertEqual(config.effective_max_leverage(), 100.0)
+        uid = self.make_user("lev_100x", cash=10000.0)
+        res = self.trading.set_leverage(uid, 100)
+        self.assertEqual(res["leverage"], 100.0)
+        with self.assertRaises(Exception):
+            self.trading.set_leverage(uid, 100.5)
+
+        order = self.trading.place_order(uid, {
+            "symbol": "BTC/USDT", "side": "buy", "type": "market", "qty": 1.0,
+        }, self.market)
+        self.assertIn(order["status"], ("filled", "partial"))
+        acc = self.trading.get_account(uid)
+        self.assertEqual(acc["leverage"], 100.0)
+        self.assertGreater(acc["debt"], 50000.0)
+        # 100 倍满仓初始保证金率约 1%，必须明显高于 0.5% 维持线，不能一开仓就被强平
+        self.assertGreater(acc["margin_ratio"], config.MAINTENANCE_MARGIN_RATIO * 100)
+        mine = [r for r in self.trading.check_liquidations(self.market)
+                if r["user_id"] == uid]
+        self.assertEqual(mine, [])
+
+    def test_15_high_maintenance_tightens_effective_cap(self) -> None:
+        old = config.MAINTENANCE_MARGIN_RATIO
+        try:
+            config.MAINTENANCE_MARGIN_RATIO = 0.05     # 维持线 5% → 最多 10 倍
+            self.assertEqual(config.effective_max_leverage(), 10.0)
+            uid = self.make_user("lev_cap", cash=10000.0)
+            with self.assertRaises(Exception):
+                self.trading.set_leverage(uid, 11)
+            self.assertEqual(self.trading.set_leverage(uid, 10)["leverage"], 10.0)
+        finally:
+            config.MAINTENANCE_MARGIN_RATIO = old
 
 
 if __name__ == "__main__":

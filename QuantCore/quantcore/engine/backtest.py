@@ -34,7 +34,7 @@ class BacktestEngine:
         self.periods_per_year = max(1, int(periods_per_year))
         lev = leverage_conf or {}
         self.borrow_rate_daily = max(0.0, safe_float(lev.get("borrow_rate_daily"), 0.0005))
-        self.maintenance_ratio = max(0.0, min(0.5, safe_float(lev.get("maintenance_ratio"), 0.05)))
+        self.maintenance_ratio = max(0.0, min(0.5, safe_float(lev.get("maintenance_ratio"), 0.005)))
 
     # ------------------------------------------------------------ 主流程
     def run(self, strategy: Strategy, bars_map: dict[str, list[Bar]],

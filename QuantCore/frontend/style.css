@@ -242,7 +242,7 @@ html, body { height: 100%; }
 
 /* -------- 杠杆选择 -------- */
 .leverage-pick {
-  display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
+  display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px;
   margin-bottom: var(--s2);
 }
 .lev-btn {

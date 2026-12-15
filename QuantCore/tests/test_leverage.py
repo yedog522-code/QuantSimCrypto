@@ -120,6 +120,22 @@ class PortfolioLeverageTest(unittest.TestCase):
         self.assertIsNotNone(snap["margin_ratio"])
 
 
+    def test_08_hundred_x_defaults_and_maintenance_cap(self) -> None:
+        conf = cfg_mod.leverage_conf({})
+        self.assertEqual(conf["max"], 100.0)
+        self.assertAlmostEqual(conf["maintenance_ratio"], 0.005, places=6)
+        # 维持线调高到 5% → 有效上限自动收紧到 10 倍，避免开仓即强平
+        capped = cfg_mod.leverage_conf({"leverage": {"max": 100, "maintenance_ratio": 0.05}})
+        self.assertEqual(capped["max"], 10.0)
+        self.assertEqual(capped["default"], 1.0)
+        # 100 倍买入：初始保证金率约 10%（只买了 1 BTC），不会立刻触发强平
+        pf = Portfolio(10000.0, leverage=100.0)
+        self.assertTrue(pf.buy("BTC/USDT", 1.0, 96000.0, 76.8))
+        self.assertGreater(pf.debt, 80000.0)
+        self.assertFalse(pf.is_liquidatable(0.005))
+        self.assertGreater(pf.margin_ratio, 0.5)
+
+
 class RiskLeverageTest(unittest.TestCase):
     def setUp(self) -> None:
         self.risk = RiskManager({
@@ -222,10 +238,12 @@ class BacktestLeverageTest(unittest.TestCase):
             with self.assertRaises(AppError):
                 app.run_backtest({"strategy": "ma_cross", "days": 300, "leverage": 0})
             with self.assertRaises(AppError):
-                app.run_backtest({"strategy": "ma_cross", "days": 300, "leverage": 99})
+                app.run_backtest({"strategy": "ma_cross", "days": 300, "leverage": 150})
             res = app.run_backtest({"strategy": "ma_cross", "days": 300, "leverage": 3})
             self.assertEqual(res["leverage"], 3.0)
             self.assertEqual(res["request"]["leverage"], 3.0)
+            res100 = app.run_backtest({"strategy": "ma_cross", "days": 300, "leverage": 100})
+            self.assertEqual(res100["leverage"], 100.0)
         finally:
             app.source.close()
 
@@ -240,8 +258,8 @@ def _make_app(cfg_extra: dict | None = None):
         "risk": {"qty_step": 0.0001, "min_notional": 10},
         "fees": FEES,
         "engine": {"tick_interval": 1.0, "warmup_bars": 60, "clock_sync": False},
-        "leverage": {"default": 1.0, "max": 10.0,
-                     "borrow_rate_daily": 0.0005, "maintenance_ratio": 0.05},
+        "leverage": {"default": 1.0, "max": 100.0,
+                     "borrow_rate_daily": 0.0005, "maintenance_ratio": 0.005},
     }
     if cfg_extra:
         cfg.update(cfg_extra)
@@ -271,7 +289,7 @@ class AppLeverageTest(unittest.TestCase):
     def test_01_config_view_has_leverage(self) -> None:
         view = self.app.config_view()
         self.assertIn("leverage", view)
-        self.assertEqual(view["leverage"]["max"], 10.0)
+        self.assertEqual(view["leverage"]["max"], 100.0)
         self.assertIn("leverage_config", self.app.state())
 
     def test_02_paper_session_uses_leverage_and_borrows(self) -> None:
@@ -324,7 +342,7 @@ class AppLeverageTest(unittest.TestCase):
         with self.assertRaises(AppError):
             self.app.start_session({
                 "mode": "semi", "strategy": "ma_cross", "symbols": ["BTC/USDT"],
-                "capital": 10000, "leverage": 50,
+                "capital": 10000, "leverage": 150,
             })
 
 

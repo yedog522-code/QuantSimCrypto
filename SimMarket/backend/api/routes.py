@@ -128,7 +128,7 @@ def account(req: Request):
 
 @router.post("/api/account/leverage")
 def set_leverage(req: Request):
-    """调整账户杠杆倍数（1 ~ 10 倍）。杠杆只放大可开仓位，不改变账户权益。"""
+    """调整账户杠杆倍数（1 ~ 100 倍，受维持保证金率约束）。杠杆只放大可开仓位，不改变账户权益。"""
     return trading_service.set_leverage(req.uid, req.arg("leverage", None))
 
 

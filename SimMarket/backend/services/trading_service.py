@@ -143,7 +143,8 @@ def get_account(user_id: int) -> dict:
         "margin_ratio": margin_ratio,
         # 可用现金按当前杠杆还能开出的名义仓位（不含手续费，仅作界面提示）
         "buying_power": round(cash_r * leverage, 2),
-        "max_leverage": config.MAX_LEVERAGE,
+        "max_leverage": config.effective_max_leverage(),
+        "max_order_notional": config.MAX_ORDER_NOTIONAL,
         "borrow_rate_daily": config.BORROW_RATE_DAILY,
         "maintenance_ratio": config.MAINTENANCE_MARGIN_RATIO,
     }
@@ -196,18 +197,22 @@ def _repay_debt(conn, user_id: int) -> float:
 
 # ---------------------------------------------------------------- 杠杆
 def set_leverage(user_id: int, leverage) -> dict:
-    """设置账户杠杆倍数（1 ~ MAX_LEVERAGE）。
+    """设置账户杠杆倍数（1 ~ 有效上限，默认最高 100 倍）。
 
     降杠杆时检查当前持仓占用的保证金不能超过新杠杆允许的上限：
     3 倍杠杆满仓时权益只够 3 倍，不能直接调到 2 倍（会瞬间资不抵债），
     必须先减仓或还款。
+
+    有效上限 = min(MAX_LEVERAGE, 1 / (2 × 维持保证金率))：
+    初始保证金率必须至少是维持线的 2 倍，否则一开仓就触发强平。
     """
     try:
         value = float(leverage)
     except (TypeError, ValueError):
         raise ApiError("杠杆倍数必须是数字", 400, "bad_leverage") from None
-    if value != value or value < 1 or value > config.MAX_LEVERAGE:
-        raise ApiError(f"杠杆倍数需在 1 ~ {config.MAX_LEVERAGE:g} 倍之间",
+    cap = config.effective_max_leverage()
+    if value != value or value < 1 or value > cap + 1e-9:
+        raise ApiError(f"杠杆倍数需在 1 ~ {cap:g} 倍之间",
                        400, "bad_leverage")
     value = round(value, 2)
 
@@ -686,8 +691,8 @@ def check_liquidations(market: MarketEngine) -> list[dict]:
     """强平检查：有负债且「权益 / 持仓市值」低于维持保证金率的账户强制平仓。
 
     权益 = 可用现金 + 挂单冻结 + 持仓市值 - 负债。
-    触发线：权益 < 持仓市值 × MAINTENANCE_MARGIN_RATIO（默认 5%）。
-    3 倍杠杆满仓时大约在价格下跌 ~30% 时触发，10 倍约 5%。
+    触发线：权益 < 持仓市值 × MAINTENANCE_MARGIN_RATIO（默认 0.5%）。
+    3 倍满仓约在价格下跌 33% 时触发，10 倍约 9.5%，100 倍约 0.5%。
     """
     rows = db.query_all("SELECT user_id FROM accounts WHERE debt > 1e-9")
     results: list[dict] = []

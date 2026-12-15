@@ -1,6 +1,6 @@
 # 加杠杆（保证金交易）· 实现方案与接入说明
 
-> 一句话：给账户加一个「杠杆倍数」（1x ~ 10x，默认 1x 完全等于原来的行为）。
+> 一句话：给账户加一个「杠杆倍数」（1x ~ 100x，默认 1x 完全等于原来的行为）。
 > 杠杆只放大**最多能开多大仓位**，不会凭空增加权益；借来的钱按日计息，
 > 卖出/撤单自动还款，权益跌破维持保证金线会被强制平仓。
 >
@@ -12,7 +12,7 @@
 
 | 场景 | 杠杆怎么生效 |
 |------|--------------|
-| **SimMarket 交易端**（手动下单） | 账户卡片里选 1x/2x/3x/5x/10x → 应用；买入按 `名义/杠杆 + 手续费` 校验保证金，现金不够自动借入 |
+| **SimMarket 交易端**（手动下单） | 账户卡片里选 1x/2x/3x/5x/10x/20x/50x/100x → 应用；买入按 `名义/杠杆 + 手续费` 校验保证金，现金不够自动借入 |
 | **SimMarket 控制台**（`/admin`） | 「用户与资金」新增 `杠杆 / 负债` 列，鼠标悬停可看累计利息 |
 | **QuantCore 历史回测** | 侧栏选杠杆 → 回测按杠杆放大仓位上限、按 K 线虚拟时间计息、跌破维持保证金线强平 |
 | **QuantCore 纸面通道**（`broker.type = paper`） | 本地组合账本同样借款/计息/强平 |
@@ -70,8 +70,14 @@
 ### 5. 强制平仓（维持保证金）
 
 ```
-触发条件：负债 > 0 且 权益 < 持仓市值 × 维持保证金率（默认 5%）
+触发条件：负债 > 0 且 权益 < 持仓市值 × 维持保证金率（默认 0.5%）
 ```
+
+> **为什么默认维持保证金率是 0.5%，不是 5%？**
+> 100 倍满仓时初始保证金率只有 `1/100 = 1%`；如果维持线是 5%，开仓瞬间就低于强平线。
+> 所以默认维持线设为 0.5%，让初始保证金率正好是维持线的 2 倍。
+> 同时加了保护：**有效杠杆上限 = min(配置 max, 1 ÷ (2 × 维持保证金率))**。
+> 默认 0.5% → 最高 100 倍；如果把维持线调回 5%，上限会自动收紧到 10 倍。
 
 触发后：
 
@@ -80,7 +86,8 @@
 3. 回款自动还债；极端跳空导致资不抵债的剩余负债留在账上（真实交易所的穿仓处理）
 4. 写 `cash_flows(type=liquidation)` 与 `audit_logs(action=强制平仓)`
 
-参考：3 倍满仓约在价格下跌 ~30% 时强平，5 倍约 19%，10 倍约 5%。
+参考（默认维持线 0.5%）：3 倍满仓约在价格下跌 ~33% 时强平，5 倍约 19%，
+10 倍约 9.5%，100 倍约 0.5%。**100 倍下价格反向波动 0.5% 就接近强平，风险极高。**
 **杠杆越高，越容易被强平；亏损和收益同样放大。**
 
 ### 6. 风控与杠杆的关系（QuantCore）
@@ -95,7 +102,7 @@
 
 - 止损、止盈、移动止损、当日亏损熔断仍按权益比例判断；
 - 现金底线（默认 5%）仍然保留，不会把最后一分钱都借出去；
-- 回测 / 纸面盘同样执行「权益/持仓市值 < 5% 时强平」并当日停止开新仓。
+- 回测 / 纸面盘同样执行「权益/持仓市值 < 维持保证金率（默认 0.5%）时强平」并当日停止开新仓。
 
 ---
 
@@ -106,9 +113,9 @@
 ```json
 "leverage": {
   "default": 1.0,               // 默认杠杆倍数（1 = 不加杠杆）
-  "max": 10.0,                  // 允许的最大杠杆倍数，前端超出的档位自动隐藏
+  "max": 100.0,                 // 允许的最大杠杆倍数（默认最高 100 倍，前端超出的档位自动隐藏）
   "borrow_rate_daily": 0.0005,  // 借款日利率：0.05%/天，年化约 18.25%
-  "maintenance_ratio": 0.05     // 维持保证金率：权益/持仓市值低于 5% 强制平仓
+  "maintenance_ratio": 0.005    // 维持保证金率 0.5%：低于该值强制平仓；调高会自动收紧有效 max
 }
 ```
 
@@ -120,9 +127,10 @@
 | 常量 | 默认值 | 含义 |
 |------|--------|------|
 | `DEFAULT_LEVERAGE` | `1.0` | 开户默认杠杆（1x） |
-| `MAX_LEVERAGE` | `10.0` | 最大杠杆倍数 |
+| `MAX_LEVERAGE` | `100.0` | 最大杠杆倍数（实际生效值受维持保证金率约束） |
 | `BORROW_RATE_DAILY` | `0.0005` | 借款日利率（0.05%/天） |
-| `MAINTENANCE_MARGIN_RATIO` | `0.05` | 维持保证金率（5%） |
+| `MAINTENANCE_MARGIN_RATIO` | `0.005` | 维持保证金率（0.5%，对应最高 100 倍） |
+| `effective_max_leverage()` | `min(MAX_LEVERAGE, 1 ÷ (2 × 维持保证金率))` | 有效杠杆上限；调高维持线会自动收紧，避免开仓即强平 |
 
 ---
 
@@ -130,7 +138,7 @@
 
 ### 1. 界面上
 
-- **量化平台**（`http://127.0.0.1:8910`）：左侧「杠杆倍数」选 1x/2x/3x/5x/10x，
+- **量化平台**（`http://127.0.0.1:8910`）：左侧「杠杆倍数」选 1x/2x/3x/5x/10x/20x/50x/100x，
   再点「开始运行 / 开始回测」。运行中不能改杠杆（杠杆在启动时同步给交易所）。
   总资产旁会出现「杠杆 3x」徽标，可用现金下方显示 `负债 xxx · 保证金率 xx%`。
 - **交易端**（`http://127.0.0.1:8810`）：左侧「账户」卡片 →「调整杠杆」下拉选倍数 → 应用。
@@ -183,7 +191,7 @@ curl -X POST http://127.0.0.1:8910/api/backtest \
 
 | 文件 | 改动 |
 |------|------|
-| `backend/config.py` | 新增 `DEFAULT_LEVERAGE / MAX_LEVERAGE / BORROW_RATE_DAILY / MAINTENANCE_MARGIN_RATIO` |
+| `backend/config.py` | 新增 `DEFAULT_LEVERAGE / MAX_LEVERAGE(100) / BORROW_RATE_DAILY / MAINTENANCE_MARGIN_RATIO(0.5%)` 与 `effective_max_leverage()` 保护 |
 | `backend/schema.sql` | `accounts` 新增 `leverage / debt / total_interest / last_interest_ts`；`asset_snapshots` 新增 `debt`；`cash_flows.type` 扩展 `borrow / repay / liquidation` |
 | `backend/db.py` | `init_db()` 增加 `_ensure_columns()`：按 `PRAGMA table_info` 给已有老库幂等 `ALTER TABLE` 补列（用户现有 `simmarket.db` 直接可用） |
 | `backend/services/trading_service.py` | `get_account` 输出杠杆字段并按分取整；`place_order` 保证金校验 + 自动借入；`_settle_fill` / `_release_all` 自动还款；新增 `_repay_debt / set_leverage / accrue_interest / check_liquidations / _liquidate`；`settle` 快照带负债 |
@@ -194,13 +202,13 @@ curl -X POST http://127.0.0.1:8910/api/backtest \
 | `backend/api/routes.py` | 新增 `POST /api/account/leverage` |
 | `frontend/index.html` / `app.js` / `style.css` | 账户卡片杠杆/负债/保证金率/累计利息 + 杠杆调整控件；买入快捷比例按杠杆算；下单提示显示可买额度 |
 | `frontend/admin.html` / `admin.js` / `admin.css` | 用户与资金表新增「杠杆 / 负债」列 |
-| `tests/test_leverage.py`（新增） | 13 个用例：默认 1x、设置边界、借款买入、保证金拦截、撤单还款、卖出还款、虚拟时间计息、降杠杆保护、强平、快照负债、控制台字段、老库迁移 |
+| `tests/test_leverage.py`（新增） | 15 个用例：默认 1x、设置边界、借款买入、保证金拦截、撤单还款、卖出还款、虚拟时间计息、降杠杆保护、强平、快照负债、控制台字段、老库迁移、100 倍杠杆、维持线收紧上限 |
 
 ### QuantCore（量化平台）
 
 | 文件 | 改动 |
 |------|------|
-| `quantcore/config.py` | 新增 `leverage` 默认配置段与 `leverage_conf()` 边界兜底 |
+| `quantcore/config.py` | 新增 `leverage` 默认配置段（max 100 / 维持线 0.5%）与 `leverage_conf()` 边界兜底（含维持线收紧上限） |
 | `quantcore/core/portfolio.py` | `leverage / debt / total_interest`；`total_asset` 扣负债；`buy` 保证金校验与自动借入；`sell` 自动还款；`accrue_interest / margin_ratio / is_liquidatable`；`apply_account / to_state / from_state / snapshot` 保留杠杆字段 |
 | `quantcore/engine/risk.py` | `plan_buy` 按杠杆放大购买力与名义仓位上限（风控比例不变） |
 | `quantcore/engine/backtest.py` | 按 K 线虚拟时间计息；跌破维持保证金线强平；结果返回 `leverage / liquidations` |
@@ -209,7 +217,7 @@ curl -X POST http://127.0.0.1:8910/api/backtest \
 | `quantcore/api/app.py` | `start_session / run_backtest` 校验并接入 `leverage`；接币交所前同步杠杆；`config_view / state` 暴露杠杆配置 |
 | `frontend/index.html` / `app.js` / `style.css` | 侧栏杠杆选择器、KPI 杠杆徽标/负债/保证金率、请求携带 `leverage`、回测结果展示杠杆与强平次数 |
 | `config.example.json` / `config.simmarket.json` | 增加 `leverage` 配置段 |
-| `tests/test_leverage.py`（新增） | 17 个用例：组合借款/还款/计息/强平、风控购买力、回测杠杆与强平、接口校验、纸面会话杠杆下单、交易所杠杆字段同步 |
+| `tests/test_leverage.py`（新增） | 18 个用例：组合借款/还款/计息/强平、风控购买力、回测杠杆与强平、接口校验、纸面会话杠杆下单、交易所杠杆字段同步、100 倍默认与维持线收紧上限 |
 
 ### 文档
 
@@ -220,8 +228,8 @@ curl -X POST http://127.0.0.1:8910/api/backtest \
 
 ## 六、验证结果
 
-- SimMarket：**44 个测试全部通过**（原 31 个 + 新增 13 个杠杆用例）
-- QuantCore：**74 个测试全部通过**（原 57 个 + 新增 17 个杠杆用例）；`python run.py --check` 全绿
+- SimMarket：**46 个测试全部通过**（原 31 个 + 新增 15 个杠杆用例）
+- QuantCore：**75 个测试全部通过**（原 57 个 + 新增 18 个杠杆用例）；`python run.py --check` 全绿
 - 端到端（临时副本、隔离端口 8821/8911、暂停行情后逐字段比对）：
   - 量化平台以 3x 杠杆手动市价买入 2 BTC（约 19.2 万名义 > 10 万现金）
   - 交易所接受并部分成交（盘口深度限制），产生负债 84,932.15 USDT
@@ -235,6 +243,7 @@ curl -X POST http://127.0.0.1:8910/api/backtest \
 ## 七、边界与风险提示
 
 - **杠杆放大亏损**：3x 下标的跌 10%，权益约跌 30%；跌到维持保证金线会被强平。
+  100x 下价格反向波动约 0.5% 就会强平，属于极高风险档位，建议先用 2x~3x 熟悉规则。
 - **强平是市价成交**：按最新价并扣 taker 手续费；极端跳空可能穿仓（剩余负债保留）。
 - **利息按虚拟时间计**：调试台加速时间会同时加速利息累积，这是刻意设计（与行情同一时间轴）。
 - **降杠杆有限制**：有负债时降到过低会被拒绝，需先减仓或还款。

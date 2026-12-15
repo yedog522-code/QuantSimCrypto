@@ -491,7 +491,7 @@
     $('leverageHint').textContent =
       `可买额度约 ${money(acc.buying_power)} USDT · 利息 `
       + (Number(acc.borrow_rate_daily || 0) * 100).toFixed(3) + '%/天 · 维持保证金率 '
-      + (Number(acc.maintenance_ratio || 0) * 100).toFixed(1) + '%';
+      + (Number(acc.maintenance_ratio || 0) * 100).toFixed(2).replace(/\.?0+$/, '') + '%';
     $('formNote').textContent =
       `手续费：吃单 0.08% · 挂单 0.04%，单笔最小 10 USDT · 当前 ${lev}x`
       + `（可买约 ${money(acc.buying_power)} USDT）`;
@@ -648,9 +648,11 @@
     const price = Number($('orderPrice').value) || (S.quotes[S.symbol] || {}).last || 0;
     if (!price || !S.account) return;
     if (S.side === 'buy') {
-      // 买入预算按「可用现金 × 杠杆」算：加杠杆后 100% 就是满杠杆买入
+      // 买入预算按「可用现金 × 杠杆」算：加杠杆后 100% 就是满杠杆买入；
+      // 但单笔不能超过交易所上限（100x 时很容易顶到 200 万）
       const leverage = Number(S.account.leverage || 1);
-      const budget = S.account.cash * leverage * ratio;
+      const maxOrder = Number(S.account.max_order_notional || Infinity);
+      const budget = Math.min(S.account.cash * leverage * ratio, maxOrder);
       const qty = budget / price * 0.998;
       $('orderQty').value = Number(qty.toFixed(6));
     } else {

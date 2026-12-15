@@ -64,11 +64,26 @@ MAX_ORDER_NOTIONAL = 2_000_000.0
 #   买入名义金额 N 时，自有保证金至少 N / leverage（另加手续费），
 #   不够的部分自动借入计入负债，卖出/撤单/找零时用可用现金自动还款。
 DEFAULT_LEVERAGE = 1.0
-MAX_LEVERAGE = 10.0
+MAX_LEVERAGE = 100.0
 # 借款日利率（按虚拟时间计息，0.05% / 天，年化约 18.25%）
 BORROW_RATE_DAILY = 0.0005
 # 维持保证金率：账户权益 / 持仓市值 低于该比例时强制平仓（权益 = 可用 + 冻结 + 市值 - 负债）
-MAINTENANCE_MARGIN_RATIO = 0.05
+# 默认 0.5%：100 倍满仓时初始保证金率 = 1/100 = 1%，正好是维持线的 2 倍，留出缓冲；
+# 如果把它调高，有效杠杆上限会自动收紧（见 effective_max_leverage），避免一开仓就被强平。
+MAINTENANCE_MARGIN_RATIO = 0.005
+
+
+def effective_max_leverage() -> float:
+    """当前维持保证金率下真正可用的最大杠杆。
+
+    约束：初始保证金率 1/杠杆 至少是维持保证金率的 2 倍。
+    - 默认维持 0.5% → 上限 100 倍
+    - 若把维持保证金率改成 5% → 上限自动收紧到 10 倍
+    """
+    cap = float(MAX_LEVERAGE)
+    if MAINTENANCE_MARGIN_RATIO > 0:
+        cap = min(cap, 1.0 / (2.0 * MAINTENANCE_MARGIN_RATIO))
+    return round(max(1.0, cap), 2)
 
 # 管理员账号（首次启动自动创建）
 # 密码留空 = 首次启动随机生成，写在 data/admin_password.txt 里并打印到控制台。
