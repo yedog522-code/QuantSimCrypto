@@ -239,11 +239,42 @@ def _settle_after_advance() -> None:
         pass
 
 
+def _simulate_market() -> None:
+    """时间被步进 / 跳转 / 快进后，让行情沿这段虚拟时间真实波动。
+
+    以前这里只改时钟不改价格，结果「时间走了、价格没动」，
+    K 线还被补成一片零振幅平线。模拟失败不能把时间控制本身带崩。
+    """
+    try:
+        from ..runtime import RT
+        market = RT.market
+        if market is not None:
+            market.simulate_elapsed()
+    except Exception as exc:
+        try:
+            from ..runtime import RT
+            if RT.market is not None:
+                RT.market.last_error = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            pass
+
+
+def _reset_market_baseline() -> None:
+    try:
+        from ..runtime import RT
+        market = RT.market
+        if market is not None:
+            market.reset_clock_baseline()
+    except Exception:
+        pass
+
+
 def time_control(clock: ExchangeClock, payload: dict) -> dict:
     """旧版时间接口（QuantCrypto 在用）：始终返回 clock.status()。
 
     注意 clock.step() 返回的是「推进了多少秒」，不是状态，
     所以这里统一补一次 status()，别把 float 当字典用。
+    步进 / 跳转 / 快进会同步模拟这段虚拟时间的行情波动（价格与 K 线 OHLC）。
     """
     action = str(payload.get("action") or "").strip()
     try:
@@ -251,19 +282,28 @@ def time_control(clock: ExchangeClock, payload: dict) -> dict:
             return clock.set_speed(payload.get("minutes", 0))
         if action == "step":
             clock.step(payload.get("minutes", 60))
+            _simulate_market()
             _settle_after_advance()
             return clock.status()
         if action == "jump":
             clock.jump(str(payload.get("at") or ""))
+            _simulate_market()
             _settle_after_advance()
             return clock.status()
         if action == "reset":
             clock.reset()
+            _reset_market_baseline()
             _settle_after_advance()
             return clock.status()
         if action == "fast_forward":
-            count = int(float(payload.get("count") or 24))
+            raw_count = payload.get("count")
+            count = 24 if raw_count in (None, "") else int(float(raw_count))
+            if count <= 0 or count * 60 > config.MAX_ADVANCE_MINUTES:
+                raise ApiError(
+                    f"快进小时数需在 1 ~ {config.MAX_ADVANCE_MINUTES // 60} 之间",
+                    400, "bad_param")
             clock.step(count * 60)
+            _simulate_market()
             _settle_after_advance()
             return clock.status()
     except ValueError as exc:

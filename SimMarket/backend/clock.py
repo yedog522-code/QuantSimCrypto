@@ -249,7 +249,9 @@ class ExchangeClock:
         """冻结 / 恢复虚拟时间。
 
         冻结时 now() 停在暂停那一刻；恢复时把暂停期间流逝的真实秒数
-        补进 offset，所以时间接着走，不会突然跳一大段。
+        从 offset 里扣掉（offset = 虚拟 - 真实），这样 now() 从冻结那一刻
+        无缝接着走，而不是把暂停时长算两遍突然往前跳一大段。
+        （offset 不允许为负：实时档位下最多回到真实时间。）
         """
         self._ensure_loaded()
         saved = None
@@ -261,8 +263,8 @@ class ExchangeClock:
                 self._paused_at = time.time()
                 self._paused = True
             else:
-                self._offset = min(self._offset + (time.time() - self._paused_at),
-                                   OFFSET_CAP)
+                paused_for = max(0.0, time.time() - self._paused_at)
+                self._offset = max(0.0, min(self._offset - paused_for, OFFSET_CAP))
                 self._paused = False
                 self._paused_at = 0.0
                 saved = (self._offset, self._step_minutes)

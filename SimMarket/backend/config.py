@@ -48,6 +48,10 @@ DEFAULT_SETTLE_MODE = "auto"
 TIMEFRAME_SECONDS = 3600
 # 预生成多少根历史 K 线
 SEED_KLINES = 720
+# 时间加速 / 步进时，把一段虚拟时间切成不超过该秒数的子步逐点模拟：
+# 每个子步都会更新价格并写入 K 线的 open/high/low/close，
+# 避免高倍加速时每根 1 小时 K 线只采到一个价格而变成零振幅平线。
+KLINE_SUB_STEP_SECONDS = 300.0
 
 # 模拟深度：每档名义金额与档数
 DEPTH_NOTIONAL = 30_000.0

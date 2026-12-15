@@ -1515,7 +1515,7 @@
       });
       $('clockCustom').disabled = !editable;
       $('clockHint').textContent = editable
-        ? '行情每跳一次，市场时间就往前走这么多分钟。0 = 实时。'
+        ? '行情每跳一次，市场时间就往前走这么多分钟（0 = 实时）；步进 / 跳转 / 快进会同步模拟这段时间的行情波动。'
         : (clock.note || '当前行情源的时间只读，不可调整');
     }
   }

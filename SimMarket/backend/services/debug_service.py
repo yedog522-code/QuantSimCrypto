@@ -127,11 +127,13 @@ def step(actor: dict, minutes) -> dict:
         raise ApiError(
             f"步进时长需在 1 ~ {config.MAX_ADVANCE_MINUTES} 分钟之间",
             400, "bad_param")
-    clk, _ = _rt()
+    clk, market = _rt()
     try:
         clk.step(value)
     except ValueError as exc:
         raise ApiError(str(exc), 400, "bad_target") from None
+    # 时间被步进的同时，按同一套子步模型把这段虚拟时间的行情补出来
+    market.simulate_elapsed()
     settled = _settle_after_advance()
     admin_service.audit(actor, "调试·时间步进",
                         f"+{value:g} 分钟 → {clk.status()['virtual_time']}")
@@ -143,11 +145,12 @@ def jump_to(actor: dict, at: str) -> dict:
     raw = (at or "").strip()
     if not raw:
         raise ApiError("请先填写要跳转到的时间", 400, "bad_param")
-    clk, _ = _rt()
+    clk, market = _rt()
     try:
         clk.jump(raw)
     except ValueError as exc:
         raise ApiError(str(exc), 400, "bad_target") from None
+    market.simulate_elapsed()
     settled = _settle_after_advance()
     admin_service.audit(actor, "调试·时间跳转",
                         f"{raw} → {clk.status()['virtual_time']}")
@@ -156,8 +159,9 @@ def jump_to(actor: dict, at: str) -> dict:
 
 
 def reset_clock(actor: dict) -> dict:
-    clk, _ = _rt()
+    clk, market = _rt()
     clk.reset()
+    market.reset_clock_baseline()
     settled = _settle_after_advance()
     admin_service.audit(actor, "调试·回到实时", clk.status()["virtual_time"])
     return {"settled": settled.get("settled", False),
@@ -210,7 +214,7 @@ def settle_now(actor: dict, times=1, advance=0) -> dict:
         raise ApiError(f"结算次数需在 1 ~ {MAX_SETTLE_TIMES} 之间", 400, "bad_param")
     step_forward = str(advance).strip().lower() in ("1", "true", "on", "yes")
 
-    clk, _ = _rt()
+    clk, market = _rt()
     periods: list[str] = []
     if step_forward:
         hours = trading_service.settle_period_hours()
@@ -219,6 +223,8 @@ def settle_now(actor: dict, times=1, advance=0) -> dict:
                 clk.step(hours * 60)
             except ValueError as exc:
                 raise ApiError(str(exc), 400, "bad_target") from None
+            # 每跨过一个周期，价格也按这段时间真实波动，快照才不会是一条平线
+            market.simulate_elapsed()
             periods.append(trading_service.settle(force=True).get("period", ""))
     else:
         # 立即结算：当前周期写一条，次数没有意义，只做一次

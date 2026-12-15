@@ -2,7 +2,7 @@
 
 价格模型
 --------
-带动量延续的几何随机游走：每个 tick 的涨跌幅 = 漂移 + 15% 的上一段收益 + 随机噪声。
+带动量延续的几何随机游走：每个子步的涨跌幅 = 漂移 + 15% 的上一段收益 + 随机噪声。
 纯随机游走会让趋势策略永远赚不到钱（数学上就不存在趋势），
 加一点动量是为了让模拟市场具备「趋势可能存在」这个基本特征。
 
@@ -10,10 +10,16 @@
 这是布朗运动的标准性质：4 倍时间对应 2 倍波动，而不是 4 倍。
 不这么缩放，加速档位一开，价格就会瞬间飞到天上。
 
+但光按 sqrt 缩放还不够：如果每个 tick 只产出一个价格，那么 1800×（60 分钟/tick）
+和 7200×（240 分钟/tick）下每根 1 小时 K 线只采到一个点，open=high=low=close，
+画出来是一排零振幅的平线 —— 看起来就像「时间加速了但市场没波动」。
+所以 tick 内部会把这段时间切成 ≤ KLINE_SUB_STEP_SECONDS（默认 5 分钟）的虚拟子步，
+每个子步都推一次价格并更新 K 线 OHLC；手动步进 / 跳转 / 快进也走同一套子步模型。
+
 K 线
 ----
-按小时分桶。虚拟时间跨过整点就开一根新 K 线；
-加速档位很大时会一次跨过好几个小时，中间用前收价补齐，避免时间轴出现大洞。
+按小时分桶。虚拟时间跨过整点就开一根新 K 线；子步模型保证每根 K 线都有多个采样点，
+只有时钟被异常回拨等极端情况才会用前收价补齐空桶。
 """
 from __future__ import annotations
 
@@ -55,6 +61,7 @@ class MarketEngine:
         self.last_tick_at = 0.0
         self.last_error = ""
         self.paused = False
+        self._last_ts = int(self.clock.now())
         self._init_symbols()
         self._load_or_seed_klines()
 
@@ -188,37 +195,92 @@ class MarketEngine:
 
         self.clock.advance_tick()
         now = self.clock.now()
-        day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
-        dt_seconds = self.clock.seconds_per_tick()
-        scale = math.sqrt(dt_seconds / 3600.0)
+        base_dt = max(config.TICK_INTERVAL, self.clock.seconds_per_tick())
+        if self._last_ts <= 0 or now <= self._last_ts:
+            elapsed = base_dt
+        else:
+            # 用虚拟时间差作为实际经过时间：既包含档位推进，也包含真实等待与手动跳转
+            elapsed = max(base_dt, float(now - self._last_ts))
+        start_ts = now - elapsed
+        updates, dirty = self._step_span(start_ts, now)
+        self._flush(updates, dirty)
+        self._last_ts = now
 
-        updates = []
+        self.ticks += 1
+        self.last_tick_at = time.time()
+        return True
+
+    def _step_span(self, start_ts: float, end_ts: float) -> tuple[list[tuple[str, float]], dict]:
+        """模拟 [start_ts, end_ts] 这一段虚拟时间的行情路径（tick 与手动跳转共用）。
+
+        把跨度切成不超过 KLINE_SUB_STEP_SECONDS 的虚拟子步，每个子步：
+            · 按 sqrt(子步秒数/3600) 缩放波动率推一次价格
+            · 更新日内 high/low/volume 与持仓估值用的最新价
+            · 把该价格写入对应小时 K 线的 open/high/low/close
+        返回 (最终价格列表, 需要落盘的 K 线字典 {(symbol, ts): bar})。
+        """
+        span = max(0.0, float(end_ts) - float(start_ts))
+        if span <= 0:
+            return [], {}
+        sub = max(1.0, float(config.KLINE_SUB_STEP_SECONDS))
+        steps = max(1, int(math.ceil(span / sub)))
+        dt = span / steps
+        dt_hours = dt / 3600.0
+        scale = math.sqrt(dt_hours)
+        vol_scale = max(0.05, dt / max(config.TICK_INTERVAL, 1.0))
+        dirty: dict[tuple[str, int], dict] = {}
+
         with self._lock:
-            for symbol, state in self._state.items():
-                vol = state["vol"]
-                ret = (state["drift"] * (dt_seconds / 3600.0)
-                       + 0.15 * state["prev_ret"]
-                       + self._rng.gauss(0, vol * scale))
-                ret = max(-0.12, min(0.12, ret))
-                state["prev_ret"] = ret
-                new_price = _round_price(max(1e-12, state["last"] * (1 + ret)))
+            for k in range(1, steps + 1):
+                ts = int(round(start_ts + k * dt))
+                day = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                for symbol, state in self._state.items():
+                    vol = state["vol"]
+                    prev_price = state["last"]
+                    ret = (state["drift"] * dt_hours
+                           + 0.15 * state["prev_ret"]
+                           + self._rng.gauss(0, vol * scale))
+                    ret = max(-0.12, min(0.12, ret))
+                    state["prev_ret"] = ret
+                    new_price = _round_price(max(1e-12, prev_price * (1 + ret)))
+                    # 子步内部也给出上下影线（与历史 K 线种子同一套模型），
+                    # 这样 5 分钟采样合成的 1 小时 K 线也有合理的最高/最低价。
+                    wick = vol * scale * 0.55
+                    if wick > 0:
+                        bar_high = _round_price(max(prev_price, new_price)
+                                                * (1 + abs(self._rng.gauss(0, wick))))
+                        bar_low = _round_price(max(1e-12, min(prev_price, new_price)
+                                                   * (1 - abs(self._rng.gauss(0, wick)))))
+                    else:
+                        bar_high = max(prev_price, new_price)
+                        bar_low = min(prev_price, new_price)
 
-                if state["day"] != day:
-                    # 跨日：重置日内统计
-                    state["day"] = day
-                    state["prev_close"] = state["last"]
-                    state["open"] = new_price
-                    state["high"] = new_price
-                    state["low"] = new_price
-                    state["volume"] = 0.0
+                    if state["day"] != day:
+                        # 跨日：重置日内统计
+                        state["day"] = day
+                        state["prev_close"] = prev_price
+                        state["open"] = new_price
+                        state["high"] = max(new_price, bar_high)
+                        state["low"] = min(new_price, bar_low)
+                        state["volume"] = 0.0
 
-                state["last"] = new_price
-                state["high"] = max(state["high"], new_price)
-                state["low"] = min(state["low"], new_price)
-                state["volume"] += abs(self._rng.gauss(1, 0.5)) * (2000 / max(new_price, 1e-9))
-                updates.append((symbol, new_price))
-                self._update_kline(symbol, now, new_price)
+                    state["last"] = new_price
+                    state["high"] = max(state["high"], new_price, bar_high)
+                    state["low"] = min(state["low"], new_price, bar_low)
+                    state["volume"] += (abs(self._rng.gauss(1, 0.5))
+                                        * (2000 / max(new_price, 1e-9)) * vol_scale)
+                    bar = self._update_kline(symbol, ts, new_price, vol_scale,
+                                             bar_high, bar_low)
+                    if bar is not None:
+                        dirty[(symbol, bar["ts"])] = bar
 
+        updates = [(symbol, state["last"]) for symbol, state in self._state.items()]
+        return updates, dirty
+
+    def _flush(self, updates: list[tuple[str, float]], dirty: dict) -> None:
+        """把本轮价格与 K 线一次性落盘（一个事务、一次 executemany）。"""
+        if not updates and not dirty:
+            return
         with db.LOCK:
             with db.tx() as conn:
                 for symbol, price in updates:
@@ -228,10 +290,51 @@ class MarketEngine:
                         " low=?, volume=?, updated_at=? WHERE symbol=?",
                         (price, state["prev_close"], state["open"], state["high"],
                          state["low"], state["volume"], db.now_str(), symbol))
+                if dirty:
+                    conn.executemany(
+                        "INSERT INTO klines(symbol, ts, open, high, low, close, volume)"
+                        " VALUES(?,?,?,?,?,?,?) ON CONFLICT(symbol, ts) DO UPDATE SET"
+                        " open=excluded.open, high=excluded.high, low=excluded.low,"
+                        " close=excluded.close, volume=excluded.volume",
+                        [(sym, bar["ts"], bar["open"], bar["high"], bar["low"],
+                          bar["close"], bar["volume"])
+                         for (sym, _ts), bar in dirty.items()])
 
-        self.ticks += 1
-        self.last_tick_at = time.time()
-        return True
+    def simulate_elapsed(self, now: int | None = None) -> int:
+        """手动步进 / 跳转 / 快进之后，把行情沿虚拟时间补齐到 now。
+
+        以前 step()/jump()/快进只改时钟，价格一动不动，K 线被补成一片平线；
+        现在走和 tick 完全相同的子步模型，每个子步都推价格并更新 K 线 OHLC。
+        行情暂停时保持价格冻结，只把基准时间对齐。返回模拟的子步数。
+        """
+        if now is None:
+            now = int(self.clock.now())
+        now = int(now)
+        with self._lock:
+            start = self._last_ts
+        if start <= 0 or now <= start:
+            with self._lock:
+                self._last_ts = now
+            return 0
+        if self.paused:
+            with self._lock:
+                self._last_ts = now
+            return 0
+        # 单次最多模拟 MAX_ADVANCE_MINUTES（30 天），避免异常跨度卡住线程
+        max_span = float(config.MAX_ADVANCE_MINUTES) * 60.0
+        if now - start > max_span:
+            start = now - max_span
+        steps = max(1, int(math.ceil((now - start) / max(1.0, float(config.KLINE_SUB_STEP_SECONDS)))))
+        updates, dirty = self._step_span(start, now)
+        self._flush(updates, dirty)
+        with self._lock:
+            self._last_ts = now
+        return steps
+
+    def reset_clock_baseline(self) -> None:
+        """「回到实时」后把行情时间基准对齐到当前虚拟时间，避免下次 tick 误判跨度。"""
+        with self._lock:
+            self._last_ts = int(self.clock.now())
 
     def fast_forward(self, count: int) -> int:
         """调试台「快进」：同步连跑 N 个 tick，不等真实时间。
@@ -294,17 +397,24 @@ class MarketEngine:
                     (last, last, last, last, ts, state["symbol"]))
             return len(self._state)
 
-    def _update_kline(self, symbol: str, now: int, price: float) -> None:
+    def _update_kline(self, symbol: str, now: int, price: float,
+                      vol_scale: float = 1.0,
+                      high: float | None = None, low: float | None = None) -> dict | None:
+        """把一次采样价格写进对应小时 K 线（只在内存里改，落盘由调用方批量 flush）。"""
         bucket = now - now % config.TIMEFRAME_SECONDS
         bars = self._klines.setdefault(symbol, [])
+        hi = max(price, high) if high is not None else price
+        lo = min(price, low) if low is not None else price
         if not bars:
-            bars.append({"ts": bucket, "open": price, "high": price, "low": price,
-                         "close": price, "volume": 0.0})
-            return
+            bar = {"ts": bucket, "open": price, "high": hi, "low": lo,
+                   "close": price, "volume": 0.0}
+            bars.append(bar)
+            return bar
 
         last = bars[-1]
         if bucket > last["ts"]:
-            # 补齐被跳过的整点（加速档位很大时会一次跨好几个小时）
+            # 正常情况下子步 ≤ 5 分钟，会逐小时采样，不会跳过整根 K 线；
+            # 这里保留补桶逻辑只作为异常跨度（如时钟回拨）的兜底。
             guard = 0
             while last["ts"] + config.TIMEFRAME_SECONDS < bucket and guard < 240:
                 new_ts = last["ts"] + config.TIMEFRAME_SECONDS
@@ -313,24 +423,22 @@ class MarketEngine:
                 bars.append(filler)
                 last = filler
                 guard += 1
-            bars.append({"ts": bucket, "open": price, "high": price, "low": price,
-                         "close": price, "volume": 0.0})
-            last = bars[-1]
-        last["close"] = price
-        last["high"] = max(last["high"], price)
-        last["low"] = min(last["low"], price)
-        last["volume"] = round(last["volume"] + abs(self._rng.gauss(1, 0.4)) * 100, 4)
+            bar = {"ts": bucket, "open": price, "high": hi, "low": lo,
+                   "close": price, "volume": 0.0}
+            bars.append(bar)
+            last = bar
+        else:
+            # 同一根 K 线（或时钟回拨）：更新收盘价与最高/最低价
+            last["close"] = price
+            last["high"] = max(last["high"], price, hi)
+            last["low"] = min(last["low"], price, lo)
+
+        last["volume"] = round(
+            last["volume"] + abs(self._rng.gauss(1, 0.4)) * 100 * max(0.05, vol_scale), 4)
 
         if len(bars) > 3000:
             del bars[: len(bars) - 3000]
-
-        db.execute(
-            "INSERT INTO klines(symbol, ts, open, high, low, close, volume)"
-            " VALUES(?,?,?,?,?,?,?) ON CONFLICT(symbol, ts) DO UPDATE SET"
-            " high=excluded.high, low=excluded.low, close=excluded.close,"
-            " volume=excluded.volume",
-            (symbol, last["ts"], last["open"], last["high"], last["low"],
-             last["close"], last["volume"]))
+        return last
 
     # ------------------------------------------------------------ 查询
     def symbols(self) -> list[dict]:
