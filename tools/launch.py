@@ -13,6 +13,16 @@ Windows 批处理对编码极其敏感：
 
 用法（一般由 一键启动.bat 调用）：
     python tools/launch.py
+    python tools/launch.py --no-browser   # 只起服务，不自动开标签页
+
+浏览器标签页由本文件统一打开
+----------------------------
+服务自己也会「启动后开浏览器」，如果两边都开就会多出重复标签页。
+所以被本文件拉起的服务一律带 --no-open，标签页只在这里按菜单开：
+
+    完整联动（选项 2）→ 只开 3 个：量化平台、控制台、交易端
+    离线演示（选项 1）→ 只开 1 个：量化平台
+    只开币交所（选项 3）→ 只开 2 个：控制台、交易端
 """
 from __future__ import annotations
 
@@ -23,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUANT_DIR = os.path.join(BASE, "QuantCore")
@@ -30,6 +41,70 @@ EXCHANGE_DIR = os.path.join(BASE, "SimMarket")
 
 QUANT_URL = "http://127.0.0.1:8910"
 EXCHANGE_URL = "http://127.0.0.1:8810"
+ADMIN_URL = EXCHANGE_URL + "/admin"
+
+# 允许自动打开的标签页只有这三个页面
+TAB_QUANT = ("量化平台", QUANT_URL)
+TAB_ADMIN = ("控制台", ADMIN_URL)
+TAB_TERMINAL = ("交易端", EXCHANGE_URL)
+
+
+def tabs_for_choice(choice: str) -> list[tuple[str, str]]:
+    """某个菜单选项对应要打开的标签页（顺序固定，且不含任何其他页面）。"""
+    if choice == "1":
+        return [TAB_QUANT]
+    if choice == "2":
+        return [TAB_QUANT, TAB_ADMIN, TAB_TERMINAL]
+    if choice == "3":
+        return [TAB_ADMIN, TAB_TERMINAL]
+    return []
+
+
+def open_tabs(tabs: list[tuple[str, str]], enabled: bool = True) -> list[str]:
+    """按顺序打开标签页；同一地址只开一次，返回实际打开的地址列表。"""
+    unique: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for label, url in tabs:
+        if url in seen:
+            continue
+        seen.add(url)
+        unique.append((label, url))
+    if not unique:
+        return []
+
+    say("  打开页面：")
+    for label, url in unique:
+        say(f"    {label}  {url}")
+    if not enabled:
+        say("  （--no-browser：跳过自动打开浏览器，请手动访问上面的地址）")
+        return []
+
+    opened: list[str] = []
+    for label, url in unique:
+        try:
+            webbrowser.open_new_tab(url)
+            opened.append(url)
+        except Exception as exc:
+            say(f"  [提示] 没能自动打开{label}（{url}）：{exc}，请手动复制到浏览器")
+        time.sleep(0.25)
+    return opened
+
+
+def exchange_args() -> list[str]:
+    """启动 SimMarket 的参数：必须带 --no-open，标签页由启动器统一开。"""
+    return ["run.py", "--no-open"]
+
+
+def quant_args(use_exchange: bool) -> list[str]:
+    """启动 QuantCore 的参数：同样带 --no-open。"""
+    args = ["run.py", "--no-open"]
+    if use_exchange:
+        conf = os.path.join(QUANT_DIR, "config.simmarket.json")
+        if os.path.isfile(conf):
+            args += ["--config", "config.simmarket.json"]
+        else:
+            say("  [提示] 没找到 config.simmarket.json，改用默认配置启动。")
+    return args
 
 
 # ---------------------------------------------------------------- 控制台
@@ -86,7 +161,7 @@ def start_exchange() -> bool:
     if not os.path.isfile(os.path.join(EXCHANGE_DIR, "run.py")):
         say(f"  [错误] 找不到 {os.path.join(EXCHANGE_DIR, 'run.py')}")
         return False
-    spawn("SimMarket 模拟币交所", EXCHANGE_DIR, ["run.py"])
+    spawn("SimMarket 模拟币交所", EXCHANGE_DIR, exchange_args())
     if wait_healthy(EXCHANGE_URL, 30, "模拟币交所"):
         return True
     say("  [错误] 模拟币交所没能启动。请看那个新窗口里的报错，")
@@ -102,13 +177,7 @@ def start_quant(use_exchange: bool) -> bool:
         say(f"  [错误] 找不到 {os.path.join(QUANT_DIR, 'run.py')}")
         return False
 
-    args = ["run.py"]
-    if use_exchange:
-        conf = os.path.join(QUANT_DIR, "config.simmarket.json")
-        if os.path.isfile(conf):
-            args += ["--config", "config.simmarket.json"]
-        else:
-            say("  [提示] 没找到 config.simmarket.json，改用默认配置启动。")
+    args = quant_args(use_exchange)
 
     spawn("QuantCrypto 量化平台", QUANT_DIR, args)
     if wait_healthy(QUANT_URL, 30, "量化平台"):
@@ -162,10 +231,18 @@ def main() -> int:
 
     say("")
     if ok:
-        say("已启动。两个黑色窗口都不要关，关掉就等于停止服务。")
-        say(f"  量化平台    {QUANT_URL}")
-        say(f"  模拟币交所  {EXCHANGE_URL}")
+        say("已启动。服务窗口都不要关，关掉就等于停止服务。")
+        if choice in ("1", "2"):
+            say(f"  量化平台    {QUANT_URL}")
+        if choice in ("2", "3"):
+            say(f"  控制台      {ADMIN_URL}")
+            say(f"  交易端      {EXCHANGE_URL}")
         say("")
+        no_browser = "--no-browser" in sys.argv[1:]
+        opened = open_tabs(tabs_for_choice(choice), enabled=not no_browser)
+        if opened:
+            say(f"  已打开 {len(opened)} 个标签页。")
+            say("")
         if choice in ("2", "3"):
             say("提示：想用「时间加速」，需要把管理员密码填进")
             say(r"      QuantCore\config.simmarket.json 的 admin_password。")
