@@ -113,6 +113,25 @@
       <input type="number" class="capital-input" id="capitalInput" value="100000" min="100" step="1000">
     </section>
 
+    <!-- 杠杆（保证金） -->
+    <section class="field-group">
+      <label class="field-label">
+        杠杆倍数
+        <span class="field-hint" id="leverageHint">1x · 不加杠杆</span>
+      </label>
+      <div class="leverage-pick" id="leveragePick">
+        <button type="button" class="lev-btn active" data-lev="1">1x</button>
+        <button type="button" class="lev-btn" data-lev="2">2x</button>
+        <button type="button" class="lev-btn" data-lev="3">3x</button>
+        <button type="button" class="lev-btn" data-lev="5">5x</button>
+        <button type="button" class="lev-btn" data-lev="10">10x</button>
+      </div>
+      <div class="param-help" id="leverageHelp">
+        杠杆放大可用购买力与名义仓位上限（风控比例不变）；借款按日计息，亏损同样放大。
+        接币交所时启动前会自动同步到交易所账户。
+      </div>
+    </section>
+
     <div class="sidebar-footer">
       <button class="btn-primary" id="btnStart">开始运行</button>
     </div>

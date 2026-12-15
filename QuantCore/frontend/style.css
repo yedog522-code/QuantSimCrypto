@@ -240,6 +240,27 @@ html, body { height: 100%; }
 }
 .capital-input:focus { border-color: var(--accent); box-shadow: var(--focus-ring); }
 
+/* -------- 杠杆选择 -------- */
+.leverage-pick {
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;
+  margin-bottom: var(--s2);
+}
+.lev-btn {
+  padding: 6px 0; font-size: 11px; font-family: inherit;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r-md); color: var(--text-dim);
+  cursor: pointer; font-variant-numeric: tabular-nums;
+  transition: background var(--dur-fast) var(--ease),
+              color var(--dur-fast) var(--ease),
+              border-color var(--dur-fast) var(--ease);
+}
+.lev-btn:hover { background: var(--surface-3); color: var(--text); border-color: var(--border-strong); }
+.lev-btn.active {
+  background: var(--accent-soft); border-color: var(--accent-line);
+  color: var(--accent-text); font-weight: 600;
+}
+.lev-btn:disabled { opacity: .45; cursor: not-allowed; }
+
 /* -------- 时间加速 -------- */
 .clock-meta {
   font-size: 11px; color: var(--text-dim);

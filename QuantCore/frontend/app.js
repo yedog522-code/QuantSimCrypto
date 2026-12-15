@@ -31,6 +31,10 @@
     rules: { entry: [], exit: [] },
     editingKey: '',
     capitalTouched: false,   // 用户是否手动改过「初始资金」输入框
+    leverage: 1,             // 当前选择的杠杆倍数
+    leverageMax: 10,
+    leverageTouched: false,  // 用户是否手动改过杠杆（运行中/恢复时不再覆盖）
+    leverageConf: { default: 1, max: 10, borrow_rate_daily: 0.0005, maintenance_ratio: 0.05 },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -164,8 +168,15 @@
       S.strategies = stg.items || [];
       S.universe = uni.items || [];
       S.catalog = cat;
+      if (st.leverage_config) {
+        S.leverageConf = st.leverage_config;
+        S.leverageMax = Number(st.leverage_config.max || 10);
+        S.leverage = Math.min(S.leverageMax,
+          Math.max(1, Number(st.leverage_config.default || 1)));
+      }
       if (S.strategies.length) selectStrategy(S.strategies[0].key);
       renderUniverse();
+      renderLeverage();
       applyState(st);
       drawChart();
       loadClock();
@@ -325,6 +336,35 @@
     }
   }
 
+  // ============================================================ 杠杆
+  function renderLeverage() {
+    const max = S.leverageMax || 10;
+    document.querySelectorAll('#leveragePick .lev-btn').forEach((btn) => {
+      const lev = Number(btn.dataset.lev);
+      btn.classList.toggle('hidden', lev > max);
+      btn.classList.toggle('active', lev === S.leverage);
+      btn.disabled = !!S.running;
+    });
+    const hint = $('leverageHint');
+    const conf = S.leverageConf || {};
+    if (S.leverage <= 1) {
+      hint.textContent = '1x · 不加杠杆';
+    } else {
+      const rate = Number(conf.borrow_rate_daily || 0) * 100;
+      hint.textContent = `${S.leverage}x · 借款日息 ${rate.toFixed(3)}%`;
+    }
+  }
+
+  function setLeverage(value, silent) {
+    const max = S.leverageMax || 10;
+    const lev = Math.max(1, Math.min(max, Number(value) || 1));
+    S.leverage = lev;
+    renderLeverage();
+    if (!silent && lev > 1) {
+      toast(`已选择 ${lev}x 杠杆：借款按日计息，亏损同样放大`, 'warn');
+    }
+  }
+
   // ============================================================ 模式
   function setMode(mode) {
     if (S.running) return toast('运行中不能切换模式，请先停止', 'warn');
@@ -346,6 +386,14 @@
     S.lastState = st;
     S.running = !!st.running;
     S.paused = !!st.paused;
+
+    // 账户（或交易所）上的杠杆是真实生效值：没被用户手动改过时同步到选择器
+    const accLev = Number((st.account && st.account.leverage) || 1);
+    if (st.account && (st.running || st.restored || st.account_source === 'exchange')
+        && !S.leverageTouched && accLev >= 1 && accLev !== S.leverage) {
+      setLeverage(accLev, true);
+    }
+    renderLeverage();
 
     const dot = $('statusDot');
     dot.className = 'dot' + (st.running ? (st.paused ? ' paused' : ' running') : '');
@@ -396,10 +444,14 @@
     $('kpiAsset').textContent = money(acc.total_asset);
     // 接入币交所时，这里的每个数字都是直接读 /api/account 得来的，
     // 和控制台「用户与资金」是同一个接口、同一套公式 —— 标一下，免得用户以为还在看本地账本
+    const levNow = Number(acc.leverage || 1);
     $('kpiAssetSub').innerHTML =
       `<span class="${pnlClass(totalPnl)}">累计 ${pct(acc.total_pnl_pct)}</span>` +
       (st.account_source === 'exchange'
-        ? ' <span class="state-badge wait" title="与控制台「用户与资金」同源：总资产 = 可用 + 冻结 + 持仓市值">已同步币交所</span>'
+        ? ' <span class="state-badge wait" title="与控制台「用户与资金」同源：总资产 = 可用 + 冻结 + 持仓市值 - 负债">已同步币交所</span>'
+        : '') +
+      (levNow > 1
+        ? ` <span class="state-badge wait" title="杠杆倍数：借款按日计息，亏损同样放大">杠杆 ${levNow}x</span>`
         : '');
 
     $('kpiDayPnl').textContent = (dayPnl >= 0 ? '+' : '') + money(dayPnl);
@@ -414,8 +466,13 @@
 
     $('kpiCash').textContent = money(acc.cash);
     const frozen = Number(acc.frozen_cash || 0);
+    const debt = Number(acc.debt || 0);
     $('kpiFee').textContent = `累计手续费 ${money(acc.total_fee)}` +
-      (frozen > 0.005 ? ` · 挂单冻结 ${money(frozen)}` : '');
+      (frozen > 0.005 ? ` · 挂单冻结 ${money(frozen)}` : '') +
+      (debt > 0.005
+        ? ` · 负债 ${money(debt)}` +
+          (acc.margin_ratio != null ? ` · 保证金率 ${num(acc.margin_ratio, 1)}%` : '')
+        : '');
 
     // 重启后账户是「接上次的」，把本金输入框同步成账户真正的本金。
     // 不同步的话，用户上次用 5 万跑，重启后输入框回到 10 万，
@@ -1153,7 +1210,9 @@
 
     $('kpiAsset').textContent = pct(m.total_return);
     $('kpiAsset').className = 'kpi-value ' + pnlClass(m.total_return);
-    $('kpiAssetSub').textContent = '期末 ' + money(m.final) + ' USDT';
+    $('kpiAssetSub').textContent = '期末 ' + money(m.final) + ' USDT'
+      + (Number(result.leverage || 1) > 1 ? ` · ${result.leverage}x 杠杆` : '')
+      + (result.liquidations ? ` · 强平 ${result.liquidations} 次` : '');
     $('kpiDayPnl').textContent = pct(m.annual_return);
     $('kpiDayPnl').className = 'kpi-value ' + pnlClass(m.annual_return);
     $('kpiDayPnlSub').textContent = `基于 ${m.trading_bars} 根 K 线折算`
@@ -1222,6 +1281,7 @@
             params: S.params,
             symbols: Array.from(S.selected),
             capital: Number($('capitalInput').value) || 100000,
+            leverage: S.leverage,
             days: 2000,
           },
         });
@@ -1242,11 +1302,12 @@
             params: S.params,
             symbols: Array.from(S.selected),
             capital: Number($('capitalInput').value) || 100000,
+            leverage: S.leverage,
           },
         });
         applyState(st);
         startPolling();
-        toast('已开始运行');
+        toast(S.leverage > 1 ? `已开始运行（${S.leverage}x 杠杆）` : '已开始运行');
       }
     } catch (err) {
       toast(err.message, 'error');
@@ -1761,6 +1822,15 @@
     // 用户一旦手动改过初始资金，就不再拿存档去覆盖它
     $('capitalInput').addEventListener('input', () => {
       S.capitalTouched = true;
+    });
+
+    // 杠杆选择：会话运行中不允许改（杠杆是启动时同步给交易所的）
+    document.querySelectorAll('#leveragePick .lev-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (S.running) return toast('运行中不能修改杠杆，请先停止会话', 'warn');
+        S.leverageTouched = true;
+        setLeverage(Number(btn.dataset.lev));
+      });
     });
 
     document.querySelectorAll('.chart-tab').forEach((el) => {
