@@ -365,7 +365,8 @@ class MarketEngine:
         所以快进出来的成交、快照和真实跑 N 个 tick 是一回事。
         暂停状态下也会执行 —— 那是人主动按的按钮。
         """
-        from .services import trading_service
+        # 快进走优化版交易服务，结算失败才会把原因打出来。
+        from .services import trading_service_optimized as trading_service
 
         done = 0
         for _ in range(max(0, int(count))):
