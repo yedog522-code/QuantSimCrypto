@@ -6,6 +6,14 @@
   "auto_open_browser": true,
   "capital": 100000.0,
 
+  "leverage": {
+    "_说明": "杠杆（保证金）：1 = 不加杠杆；杠杆放大可用购买力与名义仓位上限，借款按日计息，权益/持仓市值低于维持保证金率时强平。接 SimMarket 时以交易所账户杠杆为准（启动前自动同步）",
+    "default": 1.0,
+    "max": 10.0,
+    "borrow_rate_daily": 0.0005,
+    "maintenance_ratio": 0.05
+  },
+
   "data": {
     "source": "mock",
     "timeframe": "1h",

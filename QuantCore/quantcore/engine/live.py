@@ -27,6 +27,7 @@ from __future__ import annotations
 import threading
 import time
 
+from .. import config as cfg_mod
 from ..brokers.base import BrokerAdapter, BrokerError
 from ..core.marketclock import MarketClock
 from ..core.models import Bar, Order, Quote, Signal
@@ -56,7 +57,8 @@ class LiveEngine:
     def __init__(self, cfg: dict, source: DataSource, broker: BrokerAdapter,
                  strategy: Strategy, symbols: list[str],
                  mode: str = "auto", capital: float | None = None,
-                 periods_per_year: int = 8760):
+                 periods_per_year: int = 8760,
+                 leverage: float | None = None):
         self.cfg = cfg or {}
         self.source = source
         self.broker = broker
@@ -64,6 +66,7 @@ class LiveEngine:
         self.symbols = list(symbols or [])
         self.mode = mode if mode in ("auto", "semi") else "auto"
         self.periods_per_year = max(1, int(periods_per_year))
+        self.leverage_conf = cfg_mod.leverage_conf(self.cfg)
 
         eng_conf = self.cfg.get("engine", {}) or {}
         self.tick_interval = max(1.0, safe_float(eng_conf.get("tick_interval"), 3.0))
@@ -82,7 +85,11 @@ class LiveEngine:
         self._last_reconcile = 0.0
 
         init_capital = safe_float(capital, safe_float(self.cfg.get("capital"), 100_000.0))
-        self.portfolio = Portfolio(init_capital)
+        if leverage is None:
+            init_leverage = self.leverage_conf["default"]
+        else:
+            init_leverage = max(1.0, min(self.leverage_conf["max"], safe_float(leverage, 1.0)))
+        self.portfolio = Portfolio(init_capital, leverage=init_leverage)
         self.risk = RiskManager(self.cfg.get("risk", {}) or {})
 
         self.logs = RingLog(max_logs)
@@ -123,7 +130,9 @@ class LiveEngine:
         self._sync_lock = threading.Lock()
 
         # 最后一步：把上次的账户接上（见 _restore_state 的说明）
-        self.restored = self._restore_state(capital)
+        self.restored = self._restore_state(capital, leverage)
+        # 纸面通道按虚拟时间计息的基准时刻（接币交所时由交易所自己计息）
+        self._last_interest_ts = self.clock.now()
 
     # ================================================================ 生命周期
     def start(self) -> None:
@@ -164,6 +173,12 @@ class LiveEngine:
                 f"账户以币交所为准：总资产 {view['total_asset']:,.2f} USDT"
                 f"（可用 {view['cash']:,.2f} / 冻结 {view.get('frozen_cash', 0):,.2f}"
                 f" / 持仓 {view['market_value']:,.2f}），与控制台同一数据源")
+        if self.portfolio.leverage > 1.0:
+            self.logs.info(
+                f"杠杆 {self.portfolio.leverage:g}x 已生效：可开名义仓位约为可用现金的 "
+                f"{self.portfolio.leverage:g} 倍，借款按日计息 "
+                f"{self.leverage_conf['borrow_rate_daily']*100:.3f}%/天，"
+                f"权益/持仓市值低于 {self.leverage_conf['maintenance_ratio']*100:.1f}% 时强平")
 
         self._thread = threading.Thread(target=self._loop, name="quantcrypto-live",
                                         daemon=True)
@@ -249,6 +264,16 @@ class LiveEngine:
         # 那三件事都要用真实的现金和持仓。
         self.sync_account()
 
+        # 纸面通道：按虚拟时间对杠杆负债计息（接币交所时由交易所计息再同步回来）
+        if not self.supports_account_sync():
+            with self._lock:
+                now = self.clock.now()
+                elapsed = now - self._last_interest_ts
+                if elapsed > 0:
+                    self.portfolio.accrue_interest(
+                        elapsed, self.leverage_conf["borrow_rate_daily"])
+                    self._last_interest_ts = now
+
         with self._lock:
             self._roll_day_if_needed()
             self._record_equity()
@@ -265,6 +290,23 @@ class LiveEngine:
 
         if self.paused:
             return
+
+        # ---------- 1.9 维持保证金检查（纸面通道；币交所那边自己会强平） ----------
+        if not self.supports_account_sync() and self.portfolio.is_liquidatable(
+                self.leverage_conf["maintenance_ratio"]):
+            self.logs.warn(
+                f"账户权益 {self.portfolio.total_asset:,.2f} 已跌破维持保证金线"
+                f"（持仓市值 {self.portfolio.market_value:,.2f} × "
+                f"{self.leverage_conf['maintenance_ratio']*100:.1f}%），强制平仓")
+            for symbol in list(self.portfolio.positions.keys()):
+                pos = self.portfolio.position(symbol)
+                quote = self.quotes.get(symbol)
+                if not pos or pos.qty <= 0 or not quote or quote.last <= 0:
+                    continue
+                self._dispatch(symbol=symbol, side="sell", qty=pos.qty,
+                               price=quote.last, reason="保证金不足，强制平仓",
+                               source="risk")
+            self.halted_today = True
 
         # ---------- 2. 强制止损 / 止盈 ----------
         for trig in self.risk.check_stops(self.portfolio):
@@ -790,7 +832,9 @@ class LiveEngine:
         view = dict(local)                 # 保留 trade_count / fill_count 等本地统计
         for key in ("cash", "frozen_cash", "market_value", "total_asset",
                     "initial_capital", "total_pnl", "total_pnl_pct",
-                    "realized_pnl", "total_fee", "position_count", "positions"):
+                    "realized_pnl", "total_fee", "position_count", "positions",
+                    "leverage", "debt", "total_interest", "margin_ratio",
+                    "buying_power"):
             if key in ext:
                 view[key] = ext[key]
         if ext.get("updated_at"):
@@ -852,6 +896,7 @@ class LiveEngine:
                 #                    local    = 本地纸面账本
                 "account_source": self.account_source,
                 "account_synced_at": int(self._account_synced_at),
+                "leverage_config": self.leverage_conf,
             }
 
     def _performance(self) -> dict:
@@ -987,7 +1032,8 @@ class LiveEngine:
                            f"{self.day_start_asset:,.2f} USDT")
 
     # ================================================================ 持久化
-    def _restore_state(self, capital: float | None) -> bool:
+    def _restore_state(self, capital: float | None,
+                       leverage: float | None = None) -> bool:
         """启动时把上次的账户接回来。返回 True 表示确实恢复了。
 
         为什么必须有这一步
@@ -1022,6 +1068,22 @@ class LiveEngine:
         if portfolio is None:
             self.logs.warn("上次的账户存档不可用，本次按新账户开始")
             return False
+
+        # 本次会话指定的杠杆：无负债时直接采用；有负债时只允许调高或维持，
+        # 降杠杆必须保证权益仍够覆盖新杠杆的保证金，否则保留原杠杆并提示。
+        if leverage is not None:
+            want = max(1.0, min(self.leverage_conf["max"], float(leverage)))
+            if portfolio.debt > 1e-9 and want < portfolio.leverage:
+                mv = portfolio.market_value
+                if mv > 0 and portfolio.total_asset < mv / want - 1e-6:
+                    self.logs.warn(
+                        f"当前负债 {portfolio.debt:,.2f} 下不能把杠杆从 "
+                        f"{portfolio.leverage:g}x 降到 {want:g}x，本次沿用原杠杆；"
+                        f"请先减仓或还款")
+                else:
+                    portfolio.leverage = want
+            else:
+                portfolio.leverage = want
 
         equity = [p for p in (saved.get("equity") or []) if isinstance(p, dict)]
         trades = [t for t in (saved.get("trade_log") or []) if isinstance(t, dict)]

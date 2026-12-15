@@ -6,6 +6,13 @@
   "auto_open_browser": true,
   "capital": 100000.0,
 
+  "leverage": {
+    "default": 1.0,
+    "max": 10.0,
+    "borrow_rate_daily": 0.0005,
+    "maintenance_ratio": 0.05
+  },
+
   "data": {
     "source": "simmarket",
     "timeframe": "1h",

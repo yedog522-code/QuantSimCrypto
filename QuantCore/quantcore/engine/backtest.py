@@ -28,15 +28,19 @@ from .risk import RiskManager
 
 class BacktestEngine:
     def __init__(self, risk_conf: dict | None = None, fee_conf: dict | None = None,
-                 periods_per_year: int = 8760):
+                 periods_per_year: int = 8760, leverage_conf: dict | None = None):
         self.risk = RiskManager(risk_conf)
         self.fee_conf = fee_conf or {}
         self.periods_per_year = max(1, int(periods_per_year))
+        lev = leverage_conf or {}
+        self.borrow_rate_daily = max(0.0, safe_float(lev.get("borrow_rate_daily"), 0.0005))
+        self.maintenance_ratio = max(0.0, min(0.5, safe_float(lev.get("maintenance_ratio"), 0.05)))
 
     # ------------------------------------------------------------ 主流程
     def run(self, strategy: Strategy, bars_map: dict[str, list[Bar]],
             capital: float = 100_000.0,
-            names: dict[str, str] | None = None) -> dict:
+            names: dict[str, str] | None = None,
+            leverage: float = 1.0) -> dict:
         """跑一次回测。
 
         Args:
@@ -44,23 +48,25 @@ class BacktestEngine:
             bars_map: {交易对: K线列表}
             capital:  初始资金
             names:    {交易对: 名称}，用于展示
+            leverage: 杠杆倍数（1 = 不加杠杆；>1 时借款计息、跌破维持保证金线强平）
 
         Returns:
             含绩效指标、净值曲线、回撤序列、成交明细的结果字典
         """
         names = names or {}
+        leverage = max(1.0, safe_float(leverage, 1.0))
         bars_map = {s: sorted(b, key=lambda x: x.ts) for s, b in bars_map.items() if b}
         if not bars_map:
-            return self._empty_result(capital, "没有可用的历史行情")
+            return self._empty_result(capital, "没有可用的历史行情", leverage)
 
         index_of: dict[str, dict[int, int]] = {
             sym: {bar.ts: i for i, bar in enumerate(bars)} for sym, bars in bars_map.items()
         }
         all_ts = sorted({bar.ts for bars in bars_map.values() for bar in bars})
         if len(all_ts) < 30:
-            return self._empty_result(capital, "历史数据太少（不足 30 根 K 线）")
+            return self._empty_result(capital, "历史数据太少（不足 30 根 K 线）", leverage)
 
-        portfolio = Portfolio(capital)
+        portfolio = Portfolio(capital, leverage=leverage)
         equity_curve: list[dict] = []
         trades: list[dict] = []
         pending: list[Signal] = []       # 上一根收盘产生、等下一根开盘执行
@@ -69,9 +75,13 @@ class BacktestEngine:
         current_day = ts_to_day(all_ts[0])
         halted_days = 0
         halted_today = False
+        liquidated_count = 0
+        prev_ts = all_ts[0]
 
         for ts in all_ts:
-            # ---------- 0. 跨日：重置当日熔断 ----------
+            # ---------- 0. 跨日 + 负债按虚拟时间计息 ----------
+            portfolio.accrue_interest(max(0, ts - prev_ts), self.borrow_rate_daily)
+            prev_ts = ts
             day = ts_to_day(ts)
             if day != current_day:
                 current_day = day
@@ -136,6 +146,19 @@ class BacktestEngine:
                 if pos and bar.high > pos.peak:
                     pos.peak = bar.high
 
+            # ---------- 4.5 维持保证金检查：跌破强平线就全部平仓 ----------
+            if portfolio.is_liquidatable(self.maintenance_ratio):
+                for sym in list(portfolio.positions.keys()):
+                    pos = portfolio.position(sym)
+                    bar = bars_now.get(sym)
+                    price = bar.close if bar else last_close.get(sym, 0.0)
+                    if not pos or pos.qty <= 0 or price <= 0:
+                        continue
+                    self._do_sell(portfolio, sym, pos.qty, price,
+                                  "保证金不足，强制平仓", trades, names, ts)
+                liquidated_count += 1
+                halted_today = True
+
             # ---------- 5. 记录净值 ----------
             equity_curve.append({
                 "ts": ts,
@@ -189,6 +212,8 @@ class BacktestEngine:
             "symbols": sorted(bars_map.keys()),
             "names": {s: names.get(s, "") for s in bars_map},
             "halted_days": halted_days,
+            "leverage": leverage,
+            "liquidations": liquidated_count,
         }
 
     # ------------------------------------------------------------ 成交价
@@ -297,7 +322,7 @@ class BacktestEngine:
         return curve
 
     # ------------------------------------------------------------ 空结果
-    def _empty_result(self, capital: float, message: str) -> dict:
+    def _empty_result(self, capital: float, message: str, leverage: float = 1.0) -> dict:
         return {
             "ok": False,
             "message": message,
@@ -306,11 +331,13 @@ class BacktestEngine:
             "benchmark_curve": [],
             "trades": [],
             "trade_total": 0,
-            "final": Portfolio(capital).snapshot(),
+            "final": Portfolio(capital, leverage=leverage).snapshot(),
             "bars_used": 0,
             "symbols": [],
             "names": {},
             "halted_days": 0,
+            "leverage": leverage,
+            "liquidations": 0,
         }
 
 
@@ -318,7 +345,9 @@ def run_backtest(strategy: Strategy, bars_map: dict[str, list[Bar]],
                  capital: float, risk_conf: dict | None = None,
                  fee_conf: dict | None = None,
                  names: dict[str, str] | None = None,
-                 periods_per_year: int = 8760) -> dict:
+                 periods_per_year: int = 8760,
+                 leverage: float = 1.0,
+                 leverage_conf: dict | None = None) -> dict:
     """便捷函数，供接口层直接调用。"""
-    engine = BacktestEngine(risk_conf, fee_conf, periods_per_year)
-    return engine.run(strategy, bars_map, capital, names)
+    engine = BacktestEngine(risk_conf, fee_conf, periods_per_year, leverage_conf)
+    return engine.run(strategy, bars_map, capital, names, leverage=leverage)

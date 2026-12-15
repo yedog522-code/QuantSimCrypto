@@ -143,6 +143,7 @@ class App:
             "risk": RiskManager(cfg.get("risk", {}) or {}).describe(),
             "fees": cfg.get("fees", {}),
             "engine": cfg.get("engine", {}),
+            "leverage": cfg_mod.leverage_conf(cfg),
         }
 
     # ================================================================ 市场时间 / 时间加速
@@ -265,6 +266,16 @@ class App:
             if capital <= 0:
                 raise AppError("bad_capital", "初始资金必须大于 0")
 
+            # 杠杆倍数：1 = 不加杠杆；超过上限直接拒绝
+            lev_conf = cfg_mod.leverage_conf(self.cfg)
+            raw_lev = payload.get("leverage", lev_conf["default"])
+            leverage = safe_float(raw_lev, float("nan"))
+            if leverage != leverage or leverage < 1 or leverage > lev_conf["max"]:
+                raise AppError(
+                    "bad_leverage",
+                    f"杠杆倍数需在 1 ~ {lev_conf['max']:g} 倍之间")
+            leverage = round(leverage, 2)
+
             # 纸面通道需要最新报价来撮合
             broker = build_broker(
                 self.cfg,
@@ -278,13 +289,26 @@ class App:
                 message = getattr(exc, "message", str(exc))
                 raise AppError("broker_failed", f"交易通道连接失败：{message}") from None
 
+            # 接币交所时，杠杆是交易所账户的属性：先同步过去，引擎再按账户对账
+            if getattr(broker, "external", False) and callable(getattr(broker, "set_leverage", None)):
+                try:
+                    broker.set_leverage(leverage)
+                except BrokerError as exc:
+                    raise AppError("leverage_failed",
+                                   f"设置交易所杠杆失败：{exc.message}") from None
+                except Exception as exc:
+                    raise AppError("leverage_failed",
+                                   f"设置交易所杠杆失败：{exc}") from None
+
             engine = LiveEngine(self.cfg, self.source, broker, strategy,
                                 symbols, mode=mode, capital=capital,
-                                periods_per_year=cfg_mod.bars_per_year(self.cfg))
+                                periods_per_year=cfg_mod.bars_per_year(self.cfg),
+                                leverage=leverage)
             self.engine = engine
             engine.start()
             self.logs.info(
                 f"会话已启动：{mode} / {strategy.name} / {len(symbols)} 个标的"
+                + (f" / {leverage:g}x 杠杆" if leverage > 1 else "")
             )
             return engine.state()
 
@@ -354,7 +378,8 @@ class App:
 
         # 重启后还没开会话时，别凭空造一个「10 万空仓」的账户 ——
         # 那正是用户看到的「钱被重置了」。有存档就按存档展示上次的账。
-        account = Portfolio(capital)
+        lev_conf = cfg_mod.leverage_conf(self.cfg)
+        account = Portfolio(capital, leverage=lev_conf["default"])
         equity: list[dict] = []
         trade_log: list[dict] = []
         day_start = capital
@@ -414,6 +439,7 @@ class App:
             # 没有运行中的会话时拿不到交易所账户，只能展示本地存档
             "account_source": "local",
             "account_synced_at": 0,
+            "leverage_config": lev_conf,
         }
 
     # ================================================================ 行情细节
@@ -471,6 +497,12 @@ class App:
         capital = safe_float(payload.get("capital"), safe_float(self.cfg.get("capital"), 1e5))
         if capital <= 0:
             raise AppError("bad_capital", "初始资金必须大于 0")
+        lev_conf = cfg_mod.leverage_conf(self.cfg)
+        leverage = safe_float(payload.get("leverage", lev_conf["default"]), float("nan"))
+        if leverage != leverage or leverage < 1 or leverage > lev_conf["max"]:
+            raise AppError("bad_leverage",
+                           f"杠杆倍数需在 1 ~ {lev_conf['max']:g} 倍之间")
+        leverage = round(leverage, 2)
 
         all_symbols = self.source.list_symbols()
         names = {item["symbol"]: item.get("name", "") for item in all_symbols}
@@ -494,8 +526,9 @@ class App:
 
         engine = BacktestEngine(self.cfg.get("risk", {}) or {},
                                 self.cfg.get("fees", {}) or {},
-                                cfg_mod.bars_per_year(self.cfg))
-        result = engine.run(strategy, bars_map, capital, names)
+                                cfg_mod.bars_per_year(self.cfg),
+                                leverage_conf=lev_conf)
+        result = engine.run(strategy, bars_map, capital, names, leverage=leverage)
         result["ran_at"] = now_ts()
         result["timeframe"] = cfg_mod.timeframe(self.cfg)
         result["request"] = {
@@ -504,11 +537,12 @@ class App:
             "symbols": symbols,
             "capital": capital,
             "days": days,
+            "leverage": leverage,
         }
         self.last_backtest = result
         self.logs.info(
             f"回测完成：{strategy.name}｜{len(bars_map)} 个标的｜"
-            f"收益 {result['metrics']['total_return']}%"
+            f"{leverage:g}x 杠杆｜收益 {result['metrics']['total_return']}%"
         )
         return result
 

@@ -56,6 +56,15 @@ class SimMarketBroker(BrokerAdapter):
             raise BrokerError(exc.code, f"查询持仓失败：{exc.message}") from None
         return account.get("positions") or []
 
+    def set_leverage(self, leverage: float) -> dict:
+        """把杠杆倍数同步到币交所账户（账户以交易所为准）。"""
+        try:
+            resp = self.client.post("/api/account/leverage",
+                                    {"leverage": safe_float(leverage, 1.0)})
+        except HttpError as exc:
+            raise BrokerError(exc.code, exc.message) from None
+        return resp
+
     # ------------------------------------------------------------ 下单
     def place_order(self, symbol: str, side: str, qty: float,
                     price: float | None = None, order_type: str = "limit") -> dict:

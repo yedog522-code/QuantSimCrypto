@@ -32,6 +32,18 @@ DEFAULT_CONFIG: dict = {
     # 初始资金（USDT）
     "capital": 100_000.0,
 
+    # ---------------- 杠杆（保证金） ----------------
+    # 默认 1 倍 = 不加杠杆，行为与原来完全一致。
+    # 杠杆放大「可用购买力」与名义仓位上限（风控比例本身不变），
+    # 借款按日计息，权益/持仓市值低于维持保证金率时强制平仓。
+    # 接 SimMarket 时以交易所账户的杠杆为准（启动会话前会自动同步）。
+    "leverage": {
+        "default": 1.0,              # 默认杠杆倍数
+        "max": 10.0,                 # 允许的最大杠杆倍数
+        "borrow_rate_daily": 0.0005,  # 借款日利率（0.05%/天，年化约 18.25%）
+        "maintenance_ratio": 0.05,    # 维持保证金率：权益/持仓市值低于该值强制平仓
+    },
+
     # ---------------- 行情数据源 ----------------
     "data": {
         # mock = 内置模拟行情（离线可用）；simmarket = 接 SimMarket 币交所；csv = 读本地 CSV
@@ -167,6 +179,38 @@ def csv_dir(cfg: dict) -> str:
         path = os.path.join(BASE_DIR, path)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+# ---------------------------------------------------------------- 杠杆配置
+def _num(value, default: float) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    if out != out or out in (float("inf"), float("-inf")):
+        return default
+    return out
+
+
+def leverage_conf(cfg: dict | None) -> dict:
+    """读取杠杆配置并做边界兜底，避免配置文件写错把系统带崩。
+
+    - max 夹在 1 ~ 100 之间
+    - default 夹在 1 ~ max 之间
+    - borrow_rate_daily / maintenance_ratio 不允许为负
+    """
+    raw = (cfg or {}).get("leverage") or {}
+    max_lev = max(1.0, min(100.0, _num(raw.get("max"), 10.0)))
+    default = _num(raw.get("default"), 1.0)
+    default = max(1.0, min(max_lev, default))
+    rate = max(0.0, _num(raw.get("borrow_rate_daily"), 0.0005))
+    maint = max(0.0, min(0.5, _num(raw.get("maintenance_ratio"), 0.05)))
+    return {
+        "default": round(default, 2),
+        "max": round(max_lev, 2),
+        "borrow_rate_daily": rate,
+        "maintenance_ratio": maint,
+    }
 
 
 # ---------------------------------------------------------------- 周期换算

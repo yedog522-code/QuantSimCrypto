@@ -16,13 +16,19 @@ class Portfolio:
     所有金额单位为 USDT，币量为小数（由风控层保证按 qty_step 取整）。
     """
 
-    def __init__(self, cash: float = 100_000.0):
+    def __init__(self, cash: float = 100_000.0, leverage: float = 1.0):
         self.initial_capital = float(cash)
         self.cash = float(cash)
         # 挂单冻结的现金。本地纸面通道不需要它（下单不冻结），
         # 但接入币交所后交易所会冻结，口径必须跟着算进总资产，
         # 否则「量化平台的总资产」会比「控制台的总资产」少一笔冻结。
         self.frozen_cash = 0.0
+        # ---------------- 杠杆（保证金） ----------------
+        # leverage 账户杠杆倍数（1 = 不加杠杆）；debt 借款本金；
+        # total_interest 累计利息。口径：总资产 = 可用 + 冻结 + 市值 - 负债。
+        self.leverage = max(1.0, float(leverage or 1.0))
+        self.debt = 0.0
+        self.total_interest = 0.0
         self.positions: dict[str, Position] = {}
         self.realized_pnl = 0.0     # 已实现盈亏（已扣手续费）
         self.total_fee = 0.0
@@ -52,25 +58,78 @@ class Portfolio:
 
     @property
     def total_asset(self) -> float:
-        # 口径与 SimMarket 的 /api/account 一致：可用 + 冻结 + 持仓市值。
-        # 少了 frozen_cash，接入币交所后两边会差一笔挂单冻结资金。
-        return self.cash + self.frozen_cash + self.market_value
+        # 口径与 SimMarket 的 /api/account 一致：可用 + 冻结 + 持仓市值 - 负债。
+        # 少了 frozen_cash，接入币交所后两边会差一笔挂单冻结资金；
+        # 少了 debt，杠杆借款会被算成「凭空多出来的钱」。
+        return self.cash + self.frozen_cash + self.market_value - self.debt
+
+    @property
+    def margin_ratio(self) -> float | None:
+        """保证金率（%）= 权益 / 持仓市值 × 100；没有持仓时返回 None。"""
+        mv = self.market_value
+        if mv <= 0:
+            return None
+        return self.total_asset / mv * 100.0
+
+    def is_liquidatable(self, maintenance_ratio: float) -> bool:
+        """权益是否跌破维持保证金线（低于持仓市值 × 维持保证金率）。"""
+        if self.debt <= 1e-9 or self.market_value <= 0 or maintenance_ratio <= 0:
+            return False
+        return self.total_asset < self.market_value * maintenance_ratio - 1e-9
 
     @property
     def position_count(self) -> int:
         return sum(1 for p in self.positions.values() if p.qty > 0)
 
     # ------------------------------------------------------------ 交易
+    def _repay_debt(self) -> float:
+        """用可用现金自动还款（卖出回款、成交找零之后调用）。"""
+        repay = min(max(0.0, self.cash), max(0.0, self.debt))
+        if repay <= 1e-9:
+            return 0.0
+        self.cash -= repay
+        self.debt = max(0.0, self.debt - repay)
+        return repay
+
+    def accrue_interest(self, seconds: float, rate_daily: float) -> float:
+        """按经过的时间对负债计息（利息计入负债，复利）。
+
+        seconds 用市场时间（虚拟时间）的秒数，这样回测/纸面盘与
+        币交所的计息口径一致：时间加速时利息也跟着走。
+        """
+        if self.debt <= 1e-9 or seconds <= 0 or rate_daily <= 0:
+            return 0.0
+        interest = self.debt * float(rate_daily) * float(seconds) / 86400.0
+        if interest <= 0:
+            return 0.0
+        self.debt += interest
+        self.total_interest += interest
+        return interest
+
     def buy(self, symbol: str, qty: float, price: float, fee: float,
             name: str = "", ts: int = 0) -> bool:
-        """买入成交。成本按「含手续费摊薄」计算。"""
+        """买入成交。成本按「含手续费摊薄」计算。
+
+        杠杆规则（与 SimMarket 一致）：
+            自有保证金至少 = 名义金额 / 杠杆 + 手续费；
+            自有现金不够全额时差额自动借入，计入 debt。
+        1 倍杠杆时 borrow 恒为 0，行为与原来完全一致。
+        """
         qty = float(qty)
         price = float(price)
         if qty <= 0 or price <= 0:
             return False
-        cost = price * qty + fee
-        if cost > self.cash + 1e-6:
+        notional = price * qty
+        cost = notional + fee
+        leverage = max(1.0, float(self.leverage or 1.0))
+        own_margin = notional / leverage + fee
+        if own_margin > self.cash + 1e-6:
             return False
+        # 自有现金不够全额时，差额自动借入
+        borrow = max(0.0, cost - self.cash)
+        if borrow > 1e-9:
+            self.debt += borrow
+            self.cash += borrow
 
         self.cash -= cost
         self.total_fee += fee
@@ -116,6 +175,8 @@ class Portfolio:
         pos.last = price
         if pos.qty <= 1e-12:
             self.positions.pop(symbol, None)
+        # 卖出回款先还杠杆借款（不改变权益，只减少后续利息）
+        self._repay_debt()
         return True
 
     # ------------------------------------------------------------ 对账
@@ -151,6 +212,13 @@ class Portfolio:
             self.realized_pnl = safe_float(account.get("realized_pnl"))
         if account.get("total_fee") is not None:
             self.total_fee = safe_float(account.get("total_fee"))
+        # 杠杆字段同样以交易所为准（旧版 /api/account 没有这些字段时保持原值）
+        if account.get("leverage") is not None:
+            self.leverage = max(1.0, safe_float(account.get("leverage"), 1.0))
+        if account.get("debt") is not None:
+            self.debt = max(0.0, safe_float(account.get("debt")))
+        if account.get("total_interest") is not None:
+            self.total_interest = safe_float(account.get("total_interest"))
 
         merged: dict[str, Position] = {}
         for item in account.get("positions") or []:
@@ -194,6 +262,9 @@ class Portfolio:
             "frozen_cash": round(self.frozen_cash, 8),
             "realized_pnl": round(self.realized_pnl, 8),
             "total_fee": round(self.total_fee, 8),
+            "leverage": round(self.leverage, 2),
+            "debt": round(self.debt, 8),
+            "total_interest": round(self.total_interest, 8),
             "trade_count": int(self.trade_count),
             "fill_count": int(self.fill_count),
             "positions": [{
@@ -229,6 +300,9 @@ class Portfolio:
         pf.frozen_cash = max(0.0, safe_float(state.get("frozen_cash")))
         pf.realized_pnl = safe_float(state.get("realized_pnl"))
         pf.total_fee = safe_float(state.get("total_fee"))
+        pf.leverage = max(1.0, safe_float(state.get("leverage"), 1.0))
+        pf.debt = max(0.0, safe_float(state.get("debt")))
+        pf.total_interest = max(0.0, safe_float(state.get("total_interest")))
         pf.trade_count = int(safe_float(state.get("trade_count")))
         pf.fill_count = int(safe_float(state.get("fill_count")))
 
@@ -270,6 +344,13 @@ class Portfolio:
             if self.initial_capital else 0.0,
             "realized_pnl": round(self.realized_pnl, 2),
             "total_fee": round(self.total_fee, 4),
+            # ---------------- 杠杆（保证金）字段 ----------------
+            "leverage": round(self.leverage, 2),
+            "debt": round(self.debt, 2),
+            "total_interest": round(self.total_interest, 4),
+            "margin_ratio": round(self.margin_ratio, 2)
+            if self.margin_ratio is not None else None,
+            "buying_power": round(max(0.0, self.cash) * self.leverage, 2),
             "position_count": self.position_count,
             "trade_count": self.trade_count,
             "fill_count": self.fill_count,
