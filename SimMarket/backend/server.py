@@ -28,6 +28,9 @@ from .market import MarketEngine
 from .runtime import RT
 from .services import admin_service, trading_service
 
+# 请求体大小上限（1 MB）：接口只接收短小 JSON，防止超大 Content-Length 吃满内存
+MAX_BODY_BYTES = 1024 * 1024
+
 
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "SimMarket/1.0"
@@ -59,7 +62,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._serve_static(path)
             return
 
-        body = self._read_body() if method == "POST" else {}
+        body = {}
+        if method == "POST":
+            try:
+                body = self._read_body()
+            except ApiError as exc:
+                self._send_json({"ok": False, "error": {
+                    "code": exc.code, "message": exc.message}}, exc.status)
+                return
         headers = {k: v for k, v in self.headers.items()}
         status, payload = router.dispatch(method, path, query, body, headers)
 
@@ -79,6 +89,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             length = 0
         if length <= 0:
             return {}
+        if length > MAX_BODY_BYTES:
+            raise ApiError("请求体过大（上限 1 MB）", 413, "body_too_large")
         raw = self.rfile.read(length)
         if not raw.strip():
             return {}
@@ -199,6 +211,8 @@ def bootstrap() -> tuple[ExchangeClock, MarketEngine]:
 
 def serve(host: str = config.HOST, port: int = config.PORT,
           open_browser: bool = False) -> None:
+    # 清掉上一次运行可能留下的停止标记，保证同一进程里再次 serve() 也能正常跑
+    _stop_flag.clear()
     clock, market = bootstrap()
     thread = threading.Thread(target=_market_loop, args=(market,),
                               name="simmarket-tick", daemon=True)

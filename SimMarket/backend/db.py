@@ -87,18 +87,30 @@ def init_db() -> None:
 
 
 class tx:
-    """事务上下文：正常提交，异常回滚。"""
+    """事务上下文：正常提交，异常回滚。
+
+    整个事务期间持有全局 LOCK（RLock，可重入），保证单连接上
+    不会出现「另一个线程的查询插进未提交事务中间」的情况。
+    """
 
     def __enter__(self) -> sqlite3.Connection:
-        self._conn = get_conn()
-        self._conn.execute("BEGIN IMMEDIATE")
+        LOCK.acquire()
+        try:
+            self._conn = get_conn()
+            self._conn.execute("BEGIN IMMEDIATE")
+        except Exception:
+            LOCK.release()
+            raise
         return self._conn
 
     def __exit__(self, exc_type, exc, tb) -> bool:
-        if exc_type is None:
-            self._conn.execute("COMMIT")
-        else:
-            self._conn.execute("ROLLBACK")
+        try:
+            if exc_type is None:
+                self._conn.execute("COMMIT")
+            else:
+                self._conn.execute("ROLLBACK")
+        finally:
+            LOCK.release()
         return False
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import traceback
 from typing import Callable
 
 from .. import db, security
@@ -41,7 +42,7 @@ class Request:
     def arg_int(self, name: str, default: int = 0) -> int:
         try:
             return int(float(self.arg(name, default)))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
 
     def arg_float(self, name: str, default: float = 0.0) -> float:
@@ -137,6 +138,10 @@ class Router:
             result = route.handler(req)
         except ApiError as exc:
             return exc.status, {"error": {"code": exc.code, "message": exc.message}}
+        except Exception:                 # 未预期异常：统一返回 JSON 500，不直接掐断连接
+            traceback.print_exc()
+            return 500, {"error": {"code": "internal_error",
+                                   "message": "服务器内部错误"}}
 
         if isinstance(result, tuple):
             payload, status = result

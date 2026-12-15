@@ -306,7 +306,7 @@ def time_control(clock: ExchangeClock, payload: dict) -> dict:
             _simulate_market()
             _settle_after_advance()
             return clock.status()
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ApiError(str(exc), 400, "bad_param") from None
     raise ApiError("action 只能是 set_speed / step / jump / reset / fast_forward",
                    400, "bad_action")

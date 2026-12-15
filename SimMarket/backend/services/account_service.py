@@ -1,9 +1,20 @@
 """账户服务：注册、登录、改密码、查询自己。"""
 from __future__ import annotations
 
+import sqlite3
+
 from .. import config, db, security
 from ..errors import ApiError
 from . import trading_service
+
+
+def _session_payload(user: dict) -> dict:
+    """登录/注册成功后的统一返回结构：token + 公开用户信息 + 账户。"""
+    return {
+        "token": security.make_token(user["id"], user["role"]),
+        "user": _public_user(user),
+        "account": trading_service.get_account(user["id"]),
+    }
 
 
 def register(username: str, password: str, display_name: str = "") -> dict:
@@ -21,7 +32,7 @@ def register(username: str, password: str, display_name: str = "") -> dict:
     ts = db.now_str()
     cap = config.INITIAL_CAPITAL
 
-    with db.LOCK:
+    try:
         with db.tx() as conn:
             cur = conn.execute(
                 "INSERT INTO users(username, display_name, password_hash, salt, role,"
@@ -35,13 +46,12 @@ def register(username: str, password: str, display_name: str = "") -> dict:
             conn.execute(
                 "INSERT INTO cash_flows(user_id, type, amount, balance, remark, created_at)"
                 " VALUES(?,?,?,?,?,?)", (uid, "deposit", cap, cap, "开户初始资金", ts))
+    except sqlite3.IntegrityError:
+        # 并发注册同名用户：上面的查重和 INSERT 之间有窗口，靠唯一约束兜底
+        raise ApiError("该用户名已被注册", 409, "duplicate_username") from None
 
     user = db.query_one("SELECT * FROM users WHERE id = ?", (uid,))
-    return {
-        "token": security.make_token(uid, "trader"),
-        "user": _public_user(user),
-        "account": trading_service.get_account(uid),
-    }
+    return _session_payload(user)
 
 
 def login(username: str, password: str) -> dict:
@@ -55,11 +65,7 @@ def login(username: str, password: str) -> dict:
 
     db.execute("UPDATE users SET last_login_at = ? WHERE id = ?",
                (db.now_str(), user["id"]))
-    return {
-        "token": security.make_token(user["id"], user["role"]),
-        "user": _public_user(user),
-        "account": trading_service.get_account(user["id"]),
-    }
+    return _session_payload(user)
 
 
 def me(user: dict) -> dict:

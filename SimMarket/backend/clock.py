@@ -30,6 +30,7 @@ offset 与档位存在 settings 表里，重启后接着用（调试到一半重
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -188,8 +189,11 @@ class ExchangeClock:
     def step(self, minutes: float) -> float:
         """手动把虚拟时间向前推进 N 分钟（立即生效，不等 tick）。"""
         self._ensure_loaded()
+        value = float(minutes)
+        if not math.isfinite(value):
+            raise ValueError("步进时长必须是有限数字")
         with self._lock:
-            add = min(max(float(minutes), 0.0), ADVANCE_MAX) * 60.0
+            add = min(max(value, 0.0), ADVANCE_MAX) * 60.0
             room = OFFSET_CAP - self._offset
             if add > room:
                 raise ValueError(
@@ -226,8 +230,11 @@ class ExchangeClock:
     def set_speed(self, minutes: float) -> dict:
         """设定每个 tick 推进的虚拟分钟数。0 = 实时。"""
         self._ensure_loaded()
+        value = float(minutes)
+        if not math.isfinite(value):
+            raise ValueError("加速档位必须是有限数字")
         with self._lock:
-            self._step_minutes = min(max(float(minutes), STEP_MIN), STEP_MAX)
+            self._step_minutes = min(max(value, STEP_MIN), STEP_MAX)
             saved = (self._offset, self._step_minutes)
         self._write_settings(*saved)
         return self.status()

@@ -16,8 +16,10 @@
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
+import zlib
 from datetime import datetime, timezone
 
 from .. import config, db
@@ -51,9 +53,39 @@ def _fee(amount: float, liquidity: str) -> float:
 
 
 def _take_ratio(key: str) -> float:
-    """稳定伪随机：同一张单在同一档的成交比例固定，便于复现。"""
-    h = abs(hash(key)) % 1000
+    """稳定伪随机：同一张单在同一档的成交比例固定，便于复现。
+
+    用 zlib.crc32 而不是内置 hash()：内置 hash() 每次启动都会加随机盐，
+    重启后同一张单的成交比例就变了，撮合结果无法复现。
+    """
+    h = zlib.crc32(key.encode("utf-8")) % 1000
     return TAKE_MIN + (TAKE_MAX - TAKE_MIN) * (h / 1000.0)
+
+
+def _is_opening(side: str, direction: str) -> bool:
+    """是否为开仓/加仓单（做多买入、做空卖出）；平仓单不新增保证金占用。"""
+    direction = direction or "long"
+    return (direction == "long" and side == "buy") or \
+           (direction == "short" and side == "sell")
+
+
+def _mark_price(row, market: MarketEngine) -> float:
+    """持仓估值价：行情表最新价 → 内存最新价 → 持仓均价，依次兜底。"""
+    price = float(row["last_price"] or 0.0)
+    if price <= 0:
+        price = float(market.last_price(row["symbol"]) or 0.0)
+    return price or float(row["avg_cost"] or 0.0)
+
+
+def _margin_error(verb: str, leverage: float, own_margin: float,
+                  notional: float, available_margin: float) -> ApiError:
+    """开仓保证金不足时的统一错误（verb：'' 做多 / '做空'）。"""
+    return ApiError(
+        f"可用保证金不足：{leverage:g} 倍杠杆下本单{verb}需要保证金 "
+        f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
+        f"可用 {available_margin:,.2f}；当前最多可开约 "
+        f"{available_margin * leverage:,.2f} USDT 名义仓位",
+        400, "insufficient_cash")
 
 
 def _match(side: str, qty: float, book: dict, limit: float = 0.0,
@@ -179,11 +211,14 @@ def _pending_open_notional_db(user_id: int) -> float:
     rows = db.query_all(
         "SELECT side, direction, price, qty, filled_qty FROM orders"
         " WHERE user_id = ? AND status IN ('pending','partial')", (user_id,))
+    return _pending_notional(rows)
+
+
+def _pending_notional(rows) -> float:
+    """把一组未成交委托里「开仓方向」的剩余名义金额加总。"""
     total = 0.0
     for o in rows:
-        opening = ((o["direction"] or "long") == "long" and o["side"] == "buy") or \
-                  ((o["direction"] or "long") == "short" and o["side"] == "sell")
-        if not opening:
+        if not _is_opening(o["side"], o["direction"]):
             continue
         remaining = max(0.0, float(o["qty"] or 0.0) - float(o["filled_qty"] or 0.0))
         total += remaining * float(o["price"] or 0.0)
@@ -303,27 +338,16 @@ def _account_metrics(conn, user_id: int, market: MarketEngine) -> dict:
     short_value = 0.0
     for r in rows:
         qty = float(r["qty"] or 0.0)
-        price = float(r["last_price"] or 0.0)
-        if price <= 0:
-            price = float(market.last_price(r["symbol"]) or 0.0)
-        if price <= 0:
-            price = float(r["avg_cost"] or 0.0)
+        price = _mark_price(r, market)
         value = price * abs(qty)
         if qty > 0:
             long_value += value
         else:
             short_value += value
-    pending = 0.0
-    for o in conn.execute(
-            "SELECT side, direction, price, qty, filled_qty FROM orders"
-            " WHERE user_id = ? AND status IN ('pending','partial')",
-            (user_id,)).fetchall():
-        opening = ((o["direction"] or "long") == "long" and o["side"] == "buy") or \
-                  ((o["direction"] or "long") == "short" and o["side"] == "sell")
-        if not opening:
-            continue
-        remaining = max(0.0, float(o["qty"] or 0.0) - float(o["filled_qty"] or 0.0))
-        pending += remaining * float(o["price"] or 0.0)
+    pending = _pending_notional(conn.execute(
+        "SELECT side, direction, price, qty, filled_qty FROM orders"
+        " WHERE user_id = ? AND status IN ('pending','partial')",
+        (user_id,)).fetchall())
     leverage = max(1.0, float(acc["leverage"] or config.DEFAULT_LEVERAGE))
     cash = float(acc["cash"] or 0.0)
     frozen = float(acc["frozen_cash"] or 0.0)
@@ -364,9 +388,9 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
         raise ApiError("交易方向只能是 long（做多）或 short（做空）", 400, "bad_direction")
     if order_type not in ("limit", "market"):
         raise ApiError("委托类型只能是 limit 或 market", 400, "bad_type")
-    if qty <= 0:
+    if qty <= 0 or not math.isfinite(qty):
         raise ApiError("数量必须大于 0", 400, "bad_qty")
-    if order_type == "limit" and price <= 0:
+    if order_type == "limit" and (price <= 0 or not math.isfinite(price)):
         raise ApiError("限价单必须填写价格", 400, "bad_price")
 
     last = market.last_price(symbol)
@@ -413,12 +437,7 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
             need = round(notional + fee_est, 8)
             own_margin = notional / leverage + fee_est
             if available_margin + 1e-9 < own_margin:
-                raise ApiError(
-                    f"可用保证金不足：{leverage:g} 倍杠杆下本单需要保证金 "
-                    f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
-                    f"可用 {available_margin:,.2f}；当前最多可开约 "
-                    f"{available_margin * leverage:,.2f} USDT 名义仓位",
-                    400, "insufficient_cash")
+                raise _margin_error("", leverage, own_margin, notional, available_margin)
             borrow = max(0.0, need - float(account["cash"]))
             old_debt = float(account["debt"] or 0.0)
             new_debt = round(old_debt + borrow, 8)
@@ -453,12 +472,7 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
                 raise ApiError("当前持有多头仓位，请先平多再做空", 400, "position_conflict")
             own_margin = notional / leverage + fee_est
             if available_margin + 1e-9 < own_margin:
-                raise ApiError(
-                    f"可用保证金不足：{leverage:g} 倍杠杆下本单做空需要保证金 "
-                    f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
-                    f"可用 {available_margin:,.2f}；当前最多可开约 "
-                    f"{available_margin * leverage:,.2f} USDT 名义仓位",
-                    400, "insufficient_cash")
+                raise _margin_error("做空", leverage, own_margin, notional, available_margin)
         else:
             # 平空 / 减空（buy + short）：冻结要支付的现金
             if pos_qty >= -1e-12:
@@ -725,14 +739,16 @@ def tick_orders(market: MarketEngine) -> None:
     for order in open_orders:
         symbol = order["symbol"]
         book = market.book(symbol)
-        remaining = order["qty"] - order["filled_qty"]
-        if remaining <= 1e-9:
-            continue
 
         with LOCK, db.tx() as conn:
             fresh = conn.execute("SELECT * FROM orders WHERE id = ?",
                                  (order["id"],)).fetchone()
             if not fresh or fresh["status"] not in ("pending", "partial"):
+                continue
+            # 剩余数量必须用事务里刚读到的 fresh 行算，不能用户外循环的旧值：
+            # 两次读取之间这张单可能已经被别的线程部分成交了。
+            remaining = fresh["qty"] - fresh["filled_qty"]
+            if remaining <= 1e-9:
                 continue
             fills, left = _match(fresh["side"], remaining, book, fresh["price"],
                                  "maker", f"t{fresh['id']}")
@@ -933,9 +949,7 @@ def check_liquidations(market: MarketEngine) -> list[dict]:
                 gross = 0.0
                 net = 0.0
                 for p in pos_rows:
-                    price = float(p["last_price"] or 0.0) \
-                        or float(market.last_price(p["symbol"]) or 0.0) \
-                        or float(p["avg_cost"] or 0.0)
+                    price = _mark_price(p, market)
                     gross += price * abs(float(p["qty"]))
                     net += price * float(p["qty"])
                 debt = float(fresh["debt"] or 0.0)
@@ -974,9 +988,7 @@ def _liquidate(conn, account, pos_rows, market: MarketEngine,
         qty = float(p["qty"])
         if abs(qty) <= 1e-12:
             continue
-        price = float(p["last_price"] or 0.0) \
-            or float(market.last_price(p["symbol"]) or 0.0) \
-            or float(p["avg_cost"] or 0.0)
+        price = _mark_price(p, market)
         if price <= 0:
             continue
         if qty > 0:

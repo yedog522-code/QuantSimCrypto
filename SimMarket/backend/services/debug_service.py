@@ -16,6 +16,8 @@
 """
 from __future__ import annotations
 
+import math
+
 from .. import clock as clock_module
 from .. import config, db
 from ..errors import ApiError
@@ -34,15 +36,18 @@ def _rt():
 
 def _to_float(value, message: str) -> float:
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         raise ApiError(message, 400, "bad_param") from None
+    if not math.isfinite(out):          # 拒绝 NaN / inf，避免把时钟参数写坏
+        raise ApiError(message, 400, "bad_param")
+    return out
 
 
 def _to_int(value, message: str) -> int:
     try:
         return int(float(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ApiError(message, 400, "bad_param") from None
 
 

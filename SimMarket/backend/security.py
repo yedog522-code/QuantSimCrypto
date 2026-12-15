@@ -15,26 +15,35 @@ import hmac
 import os
 import re
 import secrets
+import threading
 import time
 
 from . import config
 
 TOKEN_TTL = 7 * 24 * 3600
-USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,20}$")
+USERNAME_RE = re.compile(r"[a-zA-Z0-9_]{3,20}")
+_SECRET_LOCK = threading.Lock()
 
 
 def _secret() -> bytes:
-    """读密钥；不存在就生成一个并落盘（重启后 token 依然有效）。"""
+    """读密钥；不存在就生成一个并落盘（重启后 token 依然有效）。
+
+    加锁并先写临时文件再原子替换：多个线程同时首次访问时，
+    不会各自生成不同的密钥，也不会读到写了一半的文件。
+    """
     os.makedirs(config.DATA_DIR, exist_ok=True)
-    if os.path.exists(config.SECRET_PATH):
-        with open(config.SECRET_PATH, "rb") as fh:
-            data = fh.read().strip()
-            if data:
-                return data
-    data = base64.urlsafe_b64encode(secrets.token_bytes(32))
-    with open(config.SECRET_PATH, "wb") as fh:
-        fh.write(data)
-    return data
+    with _SECRET_LOCK:
+        if os.path.exists(config.SECRET_PATH):
+            with open(config.SECRET_PATH, "rb") as fh:
+                data = fh.read().strip()
+                if data:
+                    return data
+        data = base64.urlsafe_b64encode(secrets.token_bytes(32))
+        tmp = config.SECRET_PATH + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, config.SECRET_PATH)
+        return data
 
 
 def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
@@ -50,14 +59,17 @@ def verify_password(password: str, expected_hash: str, salt: str) -> bool:
 
 
 def validate_username(name: str) -> str:
-    name = (name or "").strip()
-    if not USERNAME_RE.match(name):
+    if not isinstance(name, str):
+        raise ValueError("用户名需为 3~20 位字母、数字或下划线")
+    name = name.strip()
+    if not USERNAME_RE.fullmatch(name):
         raise ValueError("用户名需为 3~20 位字母、数字或下划线")
     return name
 
 
 def validate_password(password: str) -> str:
-    password = password or ""
+    if not isinstance(password, str):
+        raise ValueError("密码格式不对")
     if len(password) < 6:
         raise ValueError("密码至少 6 位")
     if len(password) > 64:
