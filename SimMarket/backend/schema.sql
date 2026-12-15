@@ -109,13 +109,14 @@ CREATE INDEX IF NOT EXISTS idx_trades_user ON trades(user_id, created_at DESC);
 
 -- ------------------------- 持仓 -------------------------
 -- qty 带符号：正数 = 多头（做多），负数 = 空头（做空）
--- frozen_qty 只用于多头卖出挂单冻结（空头平仓买单冻结的是现金）
+-- frozen_qty 记被未成交平仓挂单冻结的数量（绝对值）：
+--   多头卖出挂单冻结多头持仓；平空买入挂单冻结空头持仓（另外还冻结现金）
 CREATE TABLE IF NOT EXISTS positions (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     symbol       TEXT    NOT NULL,
     qty          REAL    NOT NULL DEFAULT 0,
-    frozen_qty   REAL    NOT NULL DEFAULT 0,        -- 多头卖出挂单冻结
+    frozen_qty   REAL    NOT NULL DEFAULT 0,        -- 平仓挂单冻结的数量（绝对值）
     avg_cost     REAL    NOT NULL DEFAULT 0,        -- 摊薄成本（含手续费）
     realized_pnl REAL    NOT NULL DEFAULT 0,
     opened_at    TEXT,

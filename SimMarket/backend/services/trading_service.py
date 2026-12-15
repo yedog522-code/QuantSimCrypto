@@ -474,7 +474,9 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
             if available_margin + 1e-9 < own_margin:
                 raise _margin_error("做空", leverage, own_margin, notional, available_margin)
         else:
-            # 平空 / 减空（buy + short）：冻结要支付的现金
+            # 平空 / 减空（buy + short）：冻结要支付的现金 + 要平掉的空头持仓
+            # 持仓必须像平多那样冻结：否则同一空头可以挂出多张平仓单，
+            # 其中一张成交后，其余挂单就成了「无仓可平」的孤儿单
             if pos_qty >= -1e-12:
                 raise ApiError("没有可平仓的空头持仓", 400, "insufficient_position")
             available = abs(pos_qty) - float(pos["frozen_qty"] or 0.0)
@@ -492,6 +494,9 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
                 "UPDATE accounts SET cash = cash - ?, frozen_cash = frozen_cash + ?,"
                 " updated_at = ? WHERE user_id = ?",
                 (frozen_amount, frozen_amount, db.now_str(), user_id))
+            conn.execute(
+                "UPDATE positions SET frozen_qty = frozen_qty + ?, updated_at = ?"
+                " WHERE id = ?", (qty, db.now_str(), pos["id"]))
 
         cur = conn.execute(
             "INSERT INTO orders(user_id, symbol, side, direction, type, price, qty,"
@@ -582,6 +587,23 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
     pos = conn.execute("SELECT * FROM positions WHERE user_id=? AND symbol=?",
                        (user_id, symbol)).fetchone()
 
+    # 平仓单先校验持仓、再动账：校验不通过直接抛错回滚，
+    # 不能留下「钱已经改了、仓还没改」的半截状态
+    if side == "buy" and direction == "short":
+        if not pos or float(pos["qty"] or 0.0) >= -1e-12:
+            raise ApiError("空头持仓记录丢失，无法平空", 500, "position_lost")
+        held = abs(float(pos["qty"]))
+        if qty > held + 1e-8:
+            raise ApiError(f"可平空数量不足：需要 {qty:g}，可平 {held:g}",
+                           400, "insufficient_position")
+    elif side == "sell" and direction == "long":
+        if not pos or float(pos["qty"] or 0.0) <= 1e-12:
+            raise ApiError("多头持仓记录丢失，无法卖出", 500, "position_lost")
+        held = float(pos["qty"])
+        if qty > held + 1e-8:
+            raise ApiError(f"可用持仓不足：需要 {qty:g}，可用 {held:g}",
+                           400, "insufficient_position")
+
     if side == "buy":
         # 买单（开多 / 平空）：下单时钱已经从「可用」挪到「冻结」，成交从冻结里扣。
         # 如果实际成交价优于挂单价，冻结多出来的部分要退回可用；
@@ -627,19 +649,17 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
                     (user_id, symbol, _round_qty(qty), round((amount + fee) / qty, 8),
                      db.now_str(), db.now_str()))
         else:
-            # 平空 / 减空：用现金买回，结算空头已实现盈亏
-            if not pos or float(pos["qty"] or 0.0) >= -1e-12:
-                raise ApiError("空头持仓记录丢失，无法平空", 500, "position_lost")
+            # 平空 / 减空：用现金买回，结算空头已实现盈亏（同时释放冻结的空头持仓）
             _flow(conn, user_id, "buy", -pay, cash, order_id,
                   f"买入平空 {symbol} {qty:g} @ {price:g}")
             realized = (float(pos["avg_cost"]) - price) * qty - fee
             new_qty = float(pos["qty"]) + qty
-            if abs(new_qty) <= 1e-9:
+            if abs(new_qty) <= 1e-8:
                 new_qty = 0.0
             conn.execute(
-                "UPDATE positions SET qty=?, realized_pnl=realized_pnl+?, updated_at=?"
-                " WHERE id=?",
-                (_round_qty(new_qty), round(realized, 8), db.now_str(), pos["id"]))
+                "UPDATE positions SET qty=?, frozen_qty=MAX(0, frozen_qty - ?),"
+                " realized_pnl=realized_pnl+?, updated_at=? WHERE id=?",
+                (_round_qty(new_qty), qty, round(realized, 8), db.now_str(), pos["id"]))
             conn.execute(
                 "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
                 (round(realized, 8), user_id))
@@ -653,8 +673,6 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
                 (round(cash, 8), fee, db.now_str(), user_id))
             _flow(conn, user_id, "sell", amount - fee, cash, order_id,
                   f"卖出平多 {symbol} {qty:g} @ {price:g}")
-            if not pos or float(pos["qty"] or 0.0) <= 1e-12:
-                raise ApiError("多头持仓记录丢失，无法卖出", 500, "position_lost")
             realized = (price - float(pos["avg_cost"])) * qty - fee
             new_qty = max(0.0, float(pos["qty"]) - qty)
             conn.execute(
@@ -705,7 +723,7 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
 
 def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
                  direction: str, qty: float, frozen_amount: float) -> None:
-    """订单结束时释放剩余冻结。"""
+    """订单结束时释放剩余冻结（买单冻现金，平空单还冻空头持仓，平多单冻多头持仓）。"""
     if side == "buy":
         if frozen_amount > 0:
             conn.execute(
@@ -715,6 +733,12 @@ def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
                  db.now_str(), user_id))
             # 买单撤销 / 未成交部分释放出来的钱，先拿去还杠杆借款
             _repay_debt(conn, user_id)
+        if direction == "short" and qty > 0:
+            # 平空挂单冻结的是空头持仓：撤单 / 未成交部分同样要释放
+            conn.execute(
+                "UPDATE positions SET frozen_qty = MAX(0, frozen_qty - ?),"
+                " updated_at = ? WHERE user_id = ? AND symbol = ?",
+                (_round_qty(qty), db.now_str(), user_id, symbol))
     elif direction == "long":
         # 只有多头卖出挂单才冻结币量；开空挂单不冻结
         if qty > 0:
@@ -737,49 +761,107 @@ def tick_orders(market: MarketEngine) -> None:
         return
 
     for order in open_orders:
-        symbol = order["symbol"]
-        book = market.book(symbol)
+        try:
+            _tick_limit_order(order["id"], market.book(order["symbol"]))
+        except ApiError as exc:
+            # 成交时才发现仓位已不存在 / 不足（典型：同一空头挂了多张平仓单，
+            # 其中一张成交后，其余挂单成了「无仓可平」的孤儿单）。
+            # 这种单永远成交不了；若不处理，每个 tick 都会抛错回滚，
+            # 行情线程会陷入无限报错，还会连累后面的强平与结算检查。
+            # 这里在事务回滚之后单独撤销它并释放冻结，让它体面退场。
+            print(f"[SimMarket] 挂单 #{order['id']} 无法成交，自动撤销：{exc.message}")
+            try:
+                _abort_stale_order(order["id"], exc.message)
+            except Exception as abort_exc:
+                print(f"[SimMarket] 自动撤销挂单 #{order['id']} 失败：{abort_exc}")
 
-        with LOCK, db.tx() as conn:
-            fresh = conn.execute("SELECT * FROM orders WHERE id = ?",
-                                 (order["id"],)).fetchone()
-            if not fresh or fresh["status"] not in ("pending", "partial"):
-                continue
-            # 剩余数量必须用事务里刚读到的 fresh 行算，不能用户外循环的旧值：
-            # 两次读取之间这张单可能已经被别的线程部分成交了。
-            remaining = fresh["qty"] - fresh["filled_qty"]
-            if remaining <= 1e-9:
-                continue
-            fills, left = _match(fresh["side"], remaining, book, fresh["price"],
-                                 "maker", f"t{fresh['id']}")
-            if not fills:
-                continue
 
-            # 挂单成交时按自己的挂单价冻结额度释放（买入）
-            frozen_per_unit = 0.0
+def _tick_limit_order(order_id: int, book: dict) -> None:
+    with LOCK, db.tx() as conn:
+        fresh = conn.execute("SELECT * FROM orders WHERE id = ?",
+                             (order_id,)).fetchone()
+        if not fresh or fresh["status"] not in ("pending", "partial"):
+            return
+        # 剩余数量必须用事务里刚读到的 fresh 行算，不能用户外循环的旧值：
+        # 两次读取之间这张单可能已经被别的线程部分成交了。
+        remaining = fresh["qty"] - fresh["filled_qty"]
+        if remaining <= 1e-9:
+            return
+        direction = fresh["direction"] or "long"
+        # 平仓单先确认对应持仓还在：旧版本平空挂单不冻结持仓，同一空头可能挂出
+        # 多张平仓单，其中一张成交后其余的就成了「无仓可平」的孤儿单。
+        # 这种单直接撤销并释放冻结，不必等价格撞上来才报错。
+        if not _is_opening(fresh["side"], direction):
+            pos = conn.execute(
+                "SELECT qty FROM positions WHERE user_id = ? AND symbol = ?",
+                (fresh["user_id"], fresh["symbol"])).fetchone()
+            pos_qty = float(pos["qty"] or 0.0) if pos else 0.0
+            has_pos = pos_qty < -1e-12 if fresh["side"] == "buy" else pos_qty > 1e-12
+            if not has_pos:
+                _cancel_remaining(conn, fresh, direction, remaining,
+                                  "持仓已不存在，平仓委托自动撤销")
+                return
+
+        fills, left = _match(fresh["side"], remaining, book, fresh["price"],
+                             "maker", f"t{fresh['id']}")
+        if not fills:
+            return
+
+        # 挂单成交时按自己的挂单价冻结额度释放（买入）
+        frozen_per_unit = 0.0
+        if fresh["side"] == "buy":
+            frozen_per_unit = fresh["price"] * (1 + config.TAKER_FEE)
+
+        for fill in fills:
+            _settle_fill(conn, fresh["user_id"], fresh["id"], fresh["symbol"],
+                         fresh["side"], direction, fill, frozen_per_unit)
+        _update_order_progress(conn, fresh["id"])
+
+        updated = conn.execute("SELECT * FROM orders WHERE id = ?",
+                               (fresh["id"],)).fetchone()
+        if updated["filled_qty"] >= updated["qty"] - 1e-9:
+            conn.execute(
+                "UPDATE orders SET status='filled', updated_at=? WHERE id=?",
+                (db.now_str(), fresh["id"]))
             if fresh["side"] == "buy":
-                frozen_per_unit = fresh["price"] * (1 + config.TAKER_FEE)
+                leftover = fresh["price"] * (1 + config.TAKER_FEE) * left
+                _release_all(conn, fresh["user_id"], fresh["id"], fresh["symbol"],
+                             "buy", direction, left, leftover)
+        else:
+            conn.execute(
+                "UPDATE orders SET status='partial', updated_at=? WHERE id=?",
+                (db.now_str(), fresh["id"]))
 
-            for fill in fills:
-                _settle_fill(conn, fresh["user_id"], fresh["id"], symbol,
-                             fresh["side"], fresh["direction"] or "long",
-                             fill, frozen_per_unit)
-            _update_order_progress(conn, fresh["id"])
 
-            updated = conn.execute("SELECT * FROM orders WHERE id = ?",
-                                   (fresh["id"],)).fetchone()
-            if updated["filled_qty"] >= updated["qty"] - 1e-9:
-                conn.execute(
-                    "UPDATE orders SET status='filled', updated_at=? WHERE id=?",
-                    (db.now_str(), fresh["id"]))
-                if fresh["side"] == "buy":
-                    leftover = fresh["price"] * (1 + config.TAKER_FEE) * left
-                    _release_all(conn, fresh["user_id"], fresh["id"], symbol,
-                                 "buy", fresh["direction"] or "long", left, leftover)
-            else:
-                conn.execute(
-                    "UPDATE orders SET status='partial', updated_at=? WHERE id=?",
-                    (db.now_str(), fresh["id"]))
+def _cancel_remaining(conn, fresh, direction: str, remaining: float,
+                      reason: str) -> None:
+    """作废挂单的剩余数量：释放冻结（现金 / 持仓），已成交部分保留。
+
+    状态口径与撤单一致：一笔都没成交记 cancelled，已有部分成交记 partial。
+    """
+    if remaining <= 1e-9:
+        return
+    frozen = 0.0
+    if fresh["side"] == "buy":
+        frozen = fresh["price"] * (1 + config.TAKER_FEE) * remaining
+    _release_all(conn, fresh["user_id"], fresh["id"], fresh["symbol"],
+                 fresh["side"], direction, remaining, frozen)
+    status = "partial" if float(fresh["filled_qty"] or 0.0) > 1e-9 else "cancelled"
+    conn.execute(
+        "UPDATE orders SET status=?, reject_reason=?, updated_at=? WHERE id=?",
+        (status, reason, db.now_str(), fresh["id"]))
+
+
+def _abort_stale_order(order_id: int, reason: str) -> None:
+    """撤销一张永远成交不了的挂单（独立事务：调用方的事务已因异常回滚）。"""
+    with LOCK, db.tx() as conn:
+        fresh = conn.execute("SELECT * FROM orders WHERE id = ?",
+                             (order_id,)).fetchone()
+        if not fresh or fresh["status"] not in ("pending", "partial"):
+            return
+        remaining = float(fresh["qty"] or 0.0) - float(fresh["filled_qty"] or 0.0)
+        _cancel_remaining(conn, fresh, fresh["direction"] or "long",
+                          remaining, reason)
 
 
 # ---------------------------------------------------------------- 撤单
