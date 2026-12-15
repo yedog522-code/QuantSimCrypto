@@ -330,8 +330,25 @@ class App:
             },
         }
 
-
     # ================================================================ 会话控制
+    @staticmethod
+    def _resolve_leverage(payload: dict, lev_conf: dict) -> float:
+        """解析并校验杠杆倍数（1 ~ 有效上限），非法值抛 AppError。"""
+        raw_lev = payload.get("leverage", lev_conf["default"])
+        leverage = safe_float(raw_lev, float("nan"))
+        if leverage != leverage or leverage < 1 or leverage > lev_conf["max"]:
+            raise AppError("bad_leverage",
+                           f"杠杆倍数需在 1 ~ {lev_conf['max']:g} 倍之间")
+        return round(leverage, 2)
+
+    @staticmethod
+    def _symbol_list(payload: dict) -> list[str]:
+        """把请求里的 symbols 规范成去空白的字符串列表。"""
+        raw = payload.get("symbols") or []
+        if not isinstance(raw, (list, tuple)):
+            raw = [raw]
+        return [str(s).strip() for s in raw if str(s).strip()]
+
     def start_session(self, payload: dict) -> dict:
         """启动模拟实盘 / 交易验证。
 
@@ -346,16 +363,17 @@ class App:
             if self.engine and self.engine.running:
                 raise AppError("already_running", "引擎已在运行中，请先停止")
 
-            mode = (payload.get("mode") or "auto").lower()
+            mode = str(payload.get("mode") or "auto").strip().lower()
             if mode not in ("auto", "semi"):
                 raise AppError("bad_mode", "运行模式只能是 auto 或 semi")
 
-            strategy_key = payload.get("strategy") or "ma_cross"
+            strategy_key = str(payload.get("strategy") or "ma_cross").strip()
             if not has_strategy(strategy_key):
                 raise AppError("bad_strategy", f"未知策略：{strategy_key}")
-            strategy = get_strategy(strategy_key, payload.get("params") or {})
+            params = payload.get("params")
+            strategy = get_strategy(strategy_key, params if isinstance(params, dict) else {})
 
-            symbols = [str(s).strip() for s in (payload.get("symbols") or []) if str(s).strip()]
+            symbols = self._symbol_list(payload)
             if mode == "semi" and not symbols:
                 raise AppError("no_symbols", "半自动模式请先选择要盯的币种")
 
@@ -376,13 +394,7 @@ class App:
 
             # 杠杆倍数：1 = 不加杠杆；超过上限直接拒绝
             lev_conf = cfg_mod.leverage_conf(self.cfg)
-            raw_lev = payload.get("leverage", lev_conf["default"])
-            leverage = safe_float(raw_lev, float("nan"))
-            if leverage != leverage or leverage < 1 or leverage > lev_conf["max"]:
-                raise AppError(
-                    "bad_leverage",
-                    f"杠杆倍数需在 1 ~ {lev_conf['max']:g} 倍之间")
-            leverage = round(leverage, 2)
+            leverage = self._resolve_leverage(payload, lev_conf)
 
             # 纸面通道需要最新报价来撮合
             broker = build_broker(
@@ -596,25 +608,22 @@ class App:
         if self.engine and self.engine.running:
             raise AppError("engine_running", "请先停止运行中的引擎，避免抢占行情源")
 
-        strategy_key = payload.get("strategy") or "ma_cross"
+        strategy_key = str(payload.get("strategy") or "ma_cross").strip()
         if not has_strategy(strategy_key):
             raise AppError("bad_strategy", f"未知策略：{strategy_key}")
-        strategy = get_strategy(strategy_key, payload.get("params") or {})
+        params = payload.get("params")
+        strategy = get_strategy(strategy_key, params if isinstance(params, dict) else {})
 
         days = max(120, min(int(safe_float(payload.get("days"), 2000)), 3600))
         capital = safe_float(payload.get("capital"), safe_float(self.cfg.get("capital"), 1e5))
         if capital <= 0:
             raise AppError("bad_capital", "初始资金必须大于 0")
         lev_conf = cfg_mod.leverage_conf(self.cfg)
-        leverage = safe_float(payload.get("leverage", lev_conf["default"]), float("nan"))
-        if leverage != leverage or leverage < 1 or leverage > lev_conf["max"]:
-            raise AppError("bad_leverage",
-                           f"杠杆倍数需在 1 ~ {lev_conf['max']:g} 倍之间")
-        leverage = round(leverage, 2)
+        leverage = self._resolve_leverage(payload, lev_conf)
 
         all_symbols = self.source.list_symbols()
         names = {item["symbol"]: item.get("name", "") for item in all_symbols}
-        symbols = [str(s) for s in (payload.get("symbols") or []) if str(s).strip()]
+        symbols = self._symbol_list(payload)
         if not symbols:
             symbols = [item["symbol"] for item in all_symbols]
         if not symbols:
