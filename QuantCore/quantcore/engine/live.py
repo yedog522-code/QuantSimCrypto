@@ -488,7 +488,42 @@ class LiveEngine:
             )
             return
 
+        self._cancel_superseded(order)
         self._execute(order)
+
+    def _cancel_superseded(self, order: Order) -> None:
+        """新委托下达前，先撤掉同币种、同买卖侧、同方向的旧挂单。
+
+        典型场景：上一张平仓限价单没成交还挂着，策略/止损又发来新的平仓信号。
+        交易所会把被旧挂单冻结的持仓/资金算作「不可用」，不撤旧单，新单就会
+        被拒（可平数量不足 / 可用持仓不足），止损也就跟着失效。
+        新意图取代旧意图：先撤后下；撤不掉（可能刚好成交）就交给挂单对账处理。
+        """
+        direction = order.direction or "long"
+        with self._lock:
+            stale = [o for o in self.open_orders
+                     if o.symbol == order.symbol and o.side == order.side
+                     and (o.direction or "long") == direction]
+        for old in stale:
+            try:
+                self.broker.cancel_order(old.broker_order_id)
+            except BrokerError as exc:
+                self.logs.warn(
+                    f"旧挂单 #{old.id} 撤销失败（{self._label(old.symbol)}）：{exc.message}")
+                continue
+            except Exception as exc:
+                self.logs.warn(
+                    f"旧挂单 #{old.id} 撤销异常（{self._label(old.symbol)}）：{exc}")
+                continue
+            old.status = "cancelled"
+            old.reason = f"{old.reason}｜被新委托取代"
+            old.updated_at = self.clock.now()
+            with self._lock:
+                if old in self.open_orders:
+                    self.open_orders.remove(old)
+            self._push_order(old)
+            self.logs.info(
+                f"已撤旧挂单 #{old.id}（{self._label(old.symbol)}），由新委托取代")
 
     def _execute(self, order: Order) -> None:
         """真正把单送进通道，并按回执更新账本。"""
@@ -746,6 +781,7 @@ class LiveEngine:
         order = self._make_order(symbol, side, qty, price,
                                  "手动下单验证", "manual", direction)
         order.order_type = order_type
+        self._cancel_superseded(order)
         self._execute(order)
         return {"ok": True, "order": order.to_dict()}
 
@@ -797,6 +833,7 @@ class LiveEngine:
             order.qty = qty
         order.price = self._aggressive_price(order.symbol, order.side, latest)
 
+        self._cancel_superseded(order)
         self._execute(order)
         self.logs.info(f"已确认委托 #{order.id}")
         return {"ok": True, "order": order.to_dict()}
