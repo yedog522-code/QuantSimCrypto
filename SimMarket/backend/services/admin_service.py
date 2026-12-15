@@ -112,7 +112,7 @@ def list_users() -> list[dict]:
     rows = db.query_all(
         "SELECT u.id, u.username, u.display_name, u.role, u.status, u.created_at,"
         " a.cash, a.frozen_cash, a.initial_capital, a.realized_pnl, a.total_fee,"
-        " a.updated_at"
+        " a.leverage, a.debt, a.total_interest, a.updated_at"
         " FROM users u LEFT JOIN accounts a ON a.user_id = u.id ORDER BY u.id ASC")
 
     out = []
@@ -135,6 +135,9 @@ def list_users() -> list[dict]:
             "total_pnl": 0.0,
             "total_pnl_pct": 0.0,
             "position_count": 0,
+            "leverage": round(r["leverage"] or 1.0, 2),
+            "debt": round(r["debt"] or 0.0, 2),
+            "total_interest": round(r["total_interest"] or 0.0, 4),
             "updated_at": r["updated_at"] or r["created_at"],
         }
         try:
@@ -153,6 +156,9 @@ def list_users() -> list[dict]:
                 "realized_pnl": acc["realized_pnl"],
                 "total_fee": acc["total_fee"],
                 "position_count": acc["position_count"],
+                "leverage": acc["leverage"],
+                "debt": acc["debt"],
+                "total_interest": acc["total_interest"],
                 "updated_at": acc["updated_at"] or item["updated_at"],
             })
         out.append(item)
@@ -209,6 +215,7 @@ def reset_user(actor: dict, user_id: int) -> dict:
             conn.execute("DELETE FROM positions WHERE user_id = ?", (user_id,))
             conn.execute(
                 "UPDATE accounts SET cash=?, frozen_cash=0, realized_pnl=0, total_fee=0,"
+                " leverage=1, debt=0, total_interest=0, last_interest_ts=0,"
                 " updated_at=? WHERE user_id=?",
                 (account["initial_capital"], db.now_str(), user_id))
             conn.execute(

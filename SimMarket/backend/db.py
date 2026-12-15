@@ -52,12 +52,32 @@ def get_conn() -> sqlite3.Connection:
     return _CONN
 
 
+# 老库升级：schema.sql 里全是 CREATE TABLE IF NOT EXISTS，它不会给
+# 「已经存在的表」补新列。所以新增字段必须在这里按 PRAGMA table_info
+# 检查后 ALTER TABLE 补上（幂等，重复启动不会报错）。
+_COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
+    ("accounts", "leverage", "REAL NOT NULL DEFAULT 1"),
+    ("accounts", "debt", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "total_interest", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "last_interest_ts", "INTEGER NOT NULL DEFAULT 0"),
+    ("asset_snapshots", "debt", "REAL NOT NULL DEFAULT 0"),
+]
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    for table, column, ddl in _COLUMN_MIGRATIONS:
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+
+
 def init_db() -> None:
-    """建表。schema.sql 全是 IF NOT EXISTS，重复执行安全。"""
+    """建表 + 给老库补新列。schema.sql 全是 IF NOT EXISTS，重复执行安全。"""
     with LOCK:
         conn = get_conn()
         with open(config.SCHEMA_PATH, "r", encoding="utf-8") as fh:
             conn.executescript(fh.read())
+        _ensure_columns(conn)
 
 
 class tx:

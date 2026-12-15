@@ -256,7 +256,7 @@ def set_settle_config(actor: dict, mode=None, hours=None) -> dict:
 def snapshots(limit: int = 30) -> list[dict]:
     rows = db.query_all(
         "SELECT s.user_id, s.period, s.day, s.total_asset, s.cash, s.frozen_cash,"
-        " s.market_value, s.pnl, s.created_at, u.username, u.display_name"
+        " s.market_value, s.debt, s.pnl, s.created_at, u.username, u.display_name"
         " FROM asset_snapshots s LEFT JOIN users u ON u.id = s.user_id"
         " ORDER BY s.period DESC, s.user_id ASC LIMIT ?",
         (max(1, min(int(limit), 200)),))
@@ -270,6 +270,7 @@ def snapshots(limit: int = 30) -> list[dict]:
         "cash": round(float(r["cash"] or 0), 2),
         "frozen_cash": round(float(r["frozen_cash"] or 0), 2),
         "market_value": round(float(r["market_value"] or 0), 2),
+        "debt": round(float(r["debt"] or 0), 2),
         "pnl": round(float(r["pnl"] or 0), 2),
         "created_at": r["created_at"],
     } for r in rows]

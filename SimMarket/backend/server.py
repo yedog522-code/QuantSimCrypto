@@ -174,7 +174,9 @@ def _market_loop(market: MarketEngine) -> None:
             # tick() 返回 False = 调试台把行情暂停了，这一轮什么都不做。
             # 暂停时连结算检查也跳过：时间都冻住了，不该再冒出新的结算周期。
             if market.tick():
+                trading_service.accrue_interest()
                 trading_service.tick_orders(market)
+                trading_service.check_liquidations(market)
                 trading_service.auto_settle()
         except Exception as exc:      # 单轮出错不能让行情停摆
             market.last_error = f"{type(exc).__name__}: {exc}"

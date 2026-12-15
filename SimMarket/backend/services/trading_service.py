@@ -36,6 +36,15 @@ def _round_qty(qty: float) -> float:
     return round(float(qty), 8)
 
 
+def _clock_now() -> int:
+    """当前虚拟市场时间的 epoch 秒；时钟还没建好时退回真实时间。"""
+    try:
+        from ..runtime import require_clock
+        return int(require_clock().now())
+    except Exception:
+        return int(time.time())
+
+
 def _fee(amount: float, liquidity: str) -> float:
     rate = config.MAKER_FEE if liquidity == "maker" else config.TAKER_FEE
     return round(max(0.0, amount) * rate, 8)
@@ -103,18 +112,22 @@ def get_account(user_id: int) -> dict:
             "pnl_pct": round((value / cost - 1) * 100, 2) if cost else 0.0,
         })
 
-    # 用「按分取整后的分项」相加，保证界面上 总资产 = 可用 + 冻结 + 市值 严格成立
+    # 用「按分取整后的分项」相加，保证界面上 总资产 = 可用 + 冻结 + 市值 - 负债 严格成立
     # （直接对未取整的合计 round 会出现 5000669.07 vs 5000669.06 这种 1 分钱差）
     cash_r = round(account["cash"], 2)
     frozen_r = round(account["frozen_cash"], 2)
     market_value = round(market_value, 2)
-    total = round(cash_r + frozen_r + market_value, 2)
+    debt_r = round(max(0.0, float(account.get("debt") or 0.0)), 2)
+    leverage = max(1.0, float(account.get("leverage") or config.DEFAULT_LEVERAGE))
+    total = round(cash_r + frozen_r + market_value - debt_r, 2)
     initial = account["initial_capital"] or 1.0
+    # 保证金率 = 权益 / 持仓市值；没有持仓时无意义，返回 None
+    margin_ratio = round(total / market_value * 100, 2) if market_value > 0 else None
     return {
-        "cash": round(account["cash"], 2),
-        "frozen_cash": round(account["frozen_cash"], 2),
-        "market_value": round(market_value, 2),
-        "total_asset": round(total, 2),
+        "cash": cash_r,
+        "frozen_cash": frozen_r,
+        "market_value": market_value,
+        "total_asset": total,
         "initial_capital": round(account["initial_capital"], 2),
         "total_pnl": round(total - account["initial_capital"], 2),
         "total_pnl_pct": round((total / initial - 1) * 100, 2),
@@ -123,6 +136,16 @@ def get_account(user_id: int) -> dict:
         "position_count": len(pos_out),
         "positions": pos_out,
         "updated_at": account["updated_at"],
+        # ---------------- 杠杆（保证金）字段 ----------------
+        "leverage": round(leverage, 2),
+        "debt": debt_r,
+        "total_interest": round(float(account.get("total_interest") or 0.0), 4),
+        "margin_ratio": margin_ratio,
+        # 可用现金按当前杠杆还能开出的名义仓位（不含手续费，仅作界面提示）
+        "buying_power": round(cash_r * leverage, 2),
+        "max_leverage": config.MAX_LEVERAGE,
+        "borrow_rate_daily": config.BORROW_RATE_DAILY,
+        "maintenance_ratio": config.MAINTENANCE_MARGIN_RATIO,
     }
 
 
@@ -138,6 +161,78 @@ def _flow(conn, user_id: int, kind: str, amount: float, balance: float,
         " remark, created_at) VALUES(?,?,?,?,?,?,?)",
         (user_id, kind, round(amount, 8), round(balance, 8), ref_order,
          remark, db.now_str()))
+
+
+def _repay_debt(conn, user_id: int) -> float:
+    """用可用现金自动还款（卖出、撤单释放冻结、成交找零之后调用）。
+
+    还款只是「现金↓、负债↓」同额变化，不改变总资产，但能少付利息。
+    负债清零时把计息基准 last_interest_ts 归零，下次再借从新起点计息，
+    否则会把「没欠钱的那段时间」也算成利息。
+    """
+    row = conn.execute("SELECT cash, debt FROM accounts WHERE user_id = ?",
+                       (user_id,)).fetchone()
+    if not row:
+        return 0.0
+    cash = float(row["cash"] or 0.0)
+    debt = float(row["debt"] or 0.0)
+    repay = min(cash, debt)
+    if repay <= 1e-9:
+        return 0.0
+    new_cash = round(cash - repay, 8)
+    new_debt = round(max(0.0, debt - repay), 8)
+    if new_debt <= 1e-9:
+        conn.execute(
+            "UPDATE accounts SET cash=?, debt=0, last_interest_ts=0, updated_at=?"
+            " WHERE user_id=?", (new_cash, db.now_str(), user_id))
+    else:
+        conn.execute(
+            "UPDATE accounts SET cash=?, debt=?, updated_at=? WHERE user_id=?",
+            (new_cash, new_debt, db.now_str(), user_id))
+    _flow(conn, user_id, "repay", -repay, new_cash, None,
+          f"自动还款 {repay:.2f} USDT")
+    return repay
+
+
+# ---------------------------------------------------------------- 杠杆
+def set_leverage(user_id: int, leverage) -> dict:
+    """设置账户杠杆倍数（1 ~ MAX_LEVERAGE）。
+
+    降杠杆时检查当前持仓占用的保证金不能超过新杠杆允许的上限：
+    3 倍杠杆满仓时权益只够 3 倍，不能直接调到 2 倍（会瞬间资不抵债），
+    必须先减仓或还款。
+    """
+    try:
+        value = float(leverage)
+    except (TypeError, ValueError):
+        raise ApiError("杠杆倍数必须是数字", 400, "bad_leverage") from None
+    if value != value or value < 1 or value > config.MAX_LEVERAGE:
+        raise ApiError(f"杠杆倍数需在 1 ~ {config.MAX_LEVERAGE:g} 倍之间",
+                       400, "bad_leverage")
+    value = round(value, 2)
+
+    with LOCK, db.tx() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
+                               (user_id,)).fetchone()
+        if not account:
+            raise ApiError("账户不存在", 404, "no_account")
+        debt = max(0.0, float(account["debt"] or 0.0))
+        if debt > 1e-9 and value < float(account["leverage"] or 1.0):
+            row = conn.execute(
+                "SELECT COALESCE(SUM(p.qty * s.last_price), 0) FROM positions p"
+                " JOIN symbols s ON s.symbol = p.symbol"
+                " WHERE p.user_id = ? AND p.qty > 0", (user_id,)).fetchone()
+            mv = float(row[0] or 0.0)
+            equity = (float(account["cash"] or 0.0)
+                      + float(account["frozen_cash"] or 0.0) + mv - debt)
+            if mv > 0 and equity < mv / value - 1e-6:
+                raise ApiError(
+                    f"当前持仓按 {value:g} 倍杠杆需要保证金 {mv / value:,.2f} USDT，"
+                    f"账户权益只有 {equity:,.2f}，请先减仓或还款再降杠杆",
+                    400, "leverage_too_low")
+        conn.execute("UPDATE accounts SET leverage = ?, updated_at = ? WHERE user_id = ?",
+                     (value, db.now_str(), user_id))
+    return {"ok": True, "leverage": value, "account": get_account(user_id)}
 
 
 # ---------------------------------------------------------------- 下单
@@ -186,16 +281,34 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
         # ---------- 冻结 ----------
         frozen_amount = 0.0
         if side == "buy":
-            need = notional * (1 + config.TAKER_FEE)
-            if account["cash"] + 1e-9 < need:
+            leverage = max(1.0, float(account["leverage"] or config.DEFAULT_LEVERAGE))
+            fee_est = notional * config.TAKER_FEE
+            need = round(notional + fee_est, 8)
+            # 自有保证金 = 名义金额 / 杠杆 + 手续费；不够就拒绝，不能拿借来的钱当保证金
+            own_margin = notional / leverage + fee_est
+            if account["cash"] + 1e-9 < own_margin:
                 raise ApiError(
-                    f"可用资金不足：需要 {need:,.2f} USDT，"
-                    f"可用 {account['cash']:,.2f}", 400, "insufficient_cash")
-            frozen_amount = round(need, 8)
+                    f"可用保证金不足：{leverage:g} 倍杠杆下本单需要保证金 "
+                    f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
+                    f"可用 {account['cash']:,.2f}；当前最多可开约 "
+                    f"{account['cash'] * leverage:,.2f} USDT 名义仓位",
+                    400, "insufficient_cash")
+            # 自有现金不够全额时差额自动借入（计入负债）；还款在卖出/撤单时自动完成
+            borrow = max(0.0, need - float(account["cash"]))
+            old_debt = float(account["debt"] or 0.0)
+            new_debt = round(old_debt + borrow, 8)
+            new_cash = round(float(account["cash"]) + borrow - need, 8)
+            last_ts = int(account["last_interest_ts"] or 0)
+            if borrow > 1e-9 and old_debt <= 1e-9:
+                last_ts = _clock_now()          # 新借款：从这一刻开始计息
+            frozen_amount = need
             conn.execute(
-                "UPDATE accounts SET cash = cash - ?, frozen_cash = frozen_cash + ?,"
-                " updated_at = ? WHERE user_id = ?",
-                (frozen_amount, frozen_amount, db.now_str(), user_id))
+                "UPDATE accounts SET cash = ?, frozen_cash = frozen_cash + ?, debt = ?,"
+                " last_interest_ts = ?, updated_at = ? WHERE user_id = ?",
+                (new_cash, frozen_amount, new_debt, last_ts, db.now_str(), user_id))
+            if borrow > 1e-9:
+                _flow(conn, user_id, "borrow", borrow, new_cash, None,
+                      f"杠杆借入（{leverage:g}x）{borrow:.2f} USDT")
         else:
             pos = conn.execute(
                 "SELECT * FROM positions WHERE user_id = ? AND symbol = ?",
@@ -298,12 +411,19 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
         diff = release - pay
         cash = account["cash"] + diff
         frozen = max(0.0, account["frozen_cash"] - release)
+        debt = float(account["debt"] or 0.0)
         if cash < -1e-6:
-            raise ApiError("资金不足，成交失败", 400, "insufficient_cash")
+            leverage = max(1.0, float(account["leverage"] or config.DEFAULT_LEVERAGE))
+            if leverage > 1.0:
+                # 市价单实际成交价高于下单参考价（吃卖盘），差额自动借入
+                debt += -cash
+                cash = 0.0
+            else:
+                raise ApiError("资金不足，成交失败", 400, "insufficient_cash")
         conn.execute(
-            "UPDATE accounts SET cash=?, frozen_cash=?, total_fee=total_fee+?,"
+            "UPDATE accounts SET cash=?, frozen_cash=?, debt=?, total_fee=total_fee+?,"
             " updated_at=? WHERE user_id=?",
-            (round(cash, 8), round(frozen, 8), fee, db.now_str(), user_id))
+            (round(cash, 8), round(frozen, 8), round(debt, 8), fee, db.now_str(), user_id))
         _flow(conn, user_id, "buy", -pay, cash, order_id,
               f"买入 {symbol} {qty:g} @ {price:g}")
 
@@ -350,6 +470,9 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
         (order_id, user_id, symbol, side, price, _round_qty(qty),
          round(amount, 8), fee, fill.get("liquidity", "taker"), db.now_str()))
 
+    # 成交找零 / 卖出回款后，有负债就先还债（不改变权益，只减少利息）
+    _repay_debt(conn, user_id)
+
 
 def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
                  qty: float, frozen_amount: float) -> None:
@@ -361,6 +484,8 @@ def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
                 " frozen_cash = MAX(0, frozen_cash - ?), updated_at = ? WHERE user_id = ?",
                 (round(frozen_amount, 8), round(frozen_amount, 8),
                  db.now_str(), user_id))
+            # 买单撤销 / 未成交部分释放出来的钱，先拿去还杠杆借款
+            _repay_debt(conn, user_id)
     else:
         if qty > 0:
             conn.execute(
@@ -509,6 +634,180 @@ def account_snapshot(user_id: int) -> dict:
     return get_account(user_id)
 
 
+# ---------------------------------------------------------------- 杠杆：计息与强平
+def accrue_interest(now: int | None = None) -> int:
+    """按虚拟时间给有负债的账户计息（利息计入负债，复利）。
+
+    由行情线程每个 tick 调用；时间加速 / 快进时 elapsed 会跟着变大，
+    所以 600 倍速下利息也是按虚拟时间走的 —— 不会出现「时间飞了利息没动」。
+    时钟被拨回（elapsed < 0）只重置计息基准，不倒扣利息。
+    """
+    if now is None:
+        try:
+            from ..runtime import require_clock
+            now = require_clock().now()
+        except Exception:
+            return 0
+    now = int(now)
+    rows = db.query_all(
+        "SELECT user_id, last_interest_ts FROM accounts WHERE debt > 1e-9")
+    if not rows:
+        return 0
+    rate = config.BORROW_RATE_DAILY / 86400.0
+    with LOCK, db.tx() as conn:
+        for row in rows:
+            uid = row["user_id"]
+            last = int(row["last_interest_ts"] or 0)
+            if last <= 0 or now < last:
+                conn.execute("UPDATE accounts SET last_interest_ts = ? WHERE user_id = ?",
+                             (now, uid))
+                continue
+            elapsed = now - last
+            if elapsed <= 0:
+                continue
+            fresh = conn.execute("SELECT debt FROM accounts WHERE user_id = ?",
+                                 (uid,)).fetchone()
+            debt = float(fresh["debt"] or 0.0) if fresh else 0.0
+            if debt <= 1e-9:
+                conn.execute("UPDATE accounts SET last_interest_ts = 0 WHERE user_id = ?",
+                             (uid,))
+                continue
+            interest = round(debt * rate * elapsed, 8)
+            if interest <= 0:
+                continue
+            conn.execute(
+                "UPDATE accounts SET debt = debt + ?, total_interest = total_interest + ?,"
+                " last_interest_ts = ?, updated_at = ? WHERE user_id = ?",
+                (interest, interest, now, db.now_str(), uid))
+    return len(rows)
+
+
+def check_liquidations(market: MarketEngine) -> list[dict]:
+    """强平检查：有负债且「权益 / 持仓市值」低于维持保证金率的账户强制平仓。
+
+    权益 = 可用现金 + 挂单冻结 + 持仓市值 - 负债。
+    触发线：权益 < 持仓市值 × MAINTENANCE_MARGIN_RATIO（默认 5%）。
+    3 倍杠杆满仓时大约在价格下跌 ~30% 时触发，10 倍约 5%。
+    """
+    rows = db.query_all("SELECT user_id FROM accounts WHERE debt > 1e-9")
+    results: list[dict] = []
+    for row in rows:
+        uid = row["user_id"]
+        try:
+            with LOCK, db.tx() as conn:
+                fresh = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
+                                     (uid,)).fetchone()
+                if not fresh or float(fresh["debt"] or 0.0) <= 1e-9:
+                    continue
+                pos_rows = conn.execute(
+                    "SELECT p.*, s.last_price FROM positions p"
+                    " LEFT JOIN symbols s ON s.symbol = p.symbol"
+                    " WHERE p.user_id = ? AND p.qty > 0", (uid,)).fetchall()
+                if not pos_rows:
+                    continue
+                mv = 0.0
+                for p in pos_rows:
+                    price = float(p["last_price"] or 0.0) \
+                        or float(market.last_price(p["symbol"]) or 0.0) \
+                        or float(p["avg_cost"] or 0.0)
+                    mv += price * float(p["qty"])
+                debt = float(fresh["debt"] or 0.0)
+                equity = (float(fresh["cash"] or 0.0)
+                          + float(fresh["frozen_cash"] or 0.0) + mv - debt)
+                if mv <= 0 or equity >= mv * config.MAINTENANCE_MARGIN_RATIO - 1e-9:
+                    continue
+                results.append(_liquidate(conn, fresh, pos_rows, market, mv, equity))
+        except Exception as exc:      # 单个账户强平失败不能拖垮行情线程
+            print(f"[SimMarket] 强平检查异常 user={uid}: {exc}")
+    return results
+
+
+def _liquidate(conn, account, pos_rows, market: MarketEngine,
+               mv: float, equity: float) -> dict:
+    """强制平仓（在调用方的事务里执行）：撤单 → 市价卖出全部持仓 → 还款。"""
+    uid = account["user_id"]
+    ts = db.now_str()
+    debt_before = float(account["debt"] or 0.0)
+
+    # 1) 撤掉全部挂单，把冻结的现金 / 持仓释放出来
+    conn.execute(
+        "UPDATE orders SET status='cancelled', reject_reason=?, updated_at=?"
+        " WHERE user_id=? AND status IN ('pending','partial')",
+        ("保证金不足，强制平仓撤单", ts, uid))
+    conn.execute(
+        "UPDATE accounts SET cash = cash + frozen_cash, frozen_cash = 0 WHERE user_id = ?",
+        (uid,))
+    conn.execute("UPDATE positions SET frozen_qty = 0 WHERE user_id = ?", (uid,))
+
+    # 2) 逐仓按最新价市价卖出（taker 费率），写委托 / 成交 / 已实现盈亏
+    proceeds_total = 0.0
+    fee_total = 0.0
+    closed = 0
+    for p in pos_rows:
+        qty = float(p["qty"])
+        if qty <= 0:
+            continue
+        price = float(p["last_price"] or 0.0) \
+            or float(market.last_price(p["symbol"]) or 0.0) \
+            or float(p["avg_cost"] or 0.0)
+        if price <= 0:
+            continue
+        amount = price * qty
+        fee = round(amount * config.TAKER_FEE, 8)
+        proceeds = amount - fee
+        cur = conn.execute(
+            "INSERT INTO orders(user_id, symbol, side, type, price, qty, filled_qty,"
+            " avg_fill_price, filled_amount, fee, status, reject_reason, created_at,"
+            " updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'filled',?,?,?)",
+            (uid, p["symbol"], "sell", "market", round(price, 8), _round_qty(qty),
+             _round_qty(qty), round(price, 8), round(amount, 8), fee,
+             "保证金不足，强制平仓", ts, ts))
+        order_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO trades(order_id, user_id, symbol, side, price, qty, amount,"
+            " fee, liquidity, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (order_id, uid, p["symbol"], "sell", round(price, 8), _round_qty(qty),
+             round(amount, 8), fee, "taker", ts))
+        realized = (price - float(p["avg_cost"])) * qty - fee
+        conn.execute(
+            "UPDATE positions SET qty=0, frozen_qty=0, realized_pnl=realized_pnl+?,"
+            " updated_at=? WHERE id=?", (round(realized, 8), ts, p["id"]))
+        conn.execute(
+            "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
+            (round(realized, 8), uid))
+        proceeds_total += proceeds
+        fee_total += fee
+        closed += 1
+
+    # 3) 回款入账并还款；资不抵债的剩余负债保留在账上（真实交易所的穿仓处理）
+    acc = conn.execute("SELECT * FROM accounts WHERE user_id = ?", (uid,)).fetchone()
+    cash = float(acc["cash"] or 0.0) + proceeds_total
+    debt = debt_before
+    repay = min(cash, debt)
+    cash -= repay
+    debt = max(0.0, debt - repay)
+    conn.execute(
+        "UPDATE accounts SET cash = ?, debt = ?, total_fee = total_fee + ?,"
+        " last_interest_ts = ?, updated_at = ? WHERE user_id = ?",
+        (round(cash, 8), round(debt, 8), round(fee_total, 8),
+         0 if debt <= 1e-9 else acc["last_interest_ts"], ts, uid))
+    _flow(conn, uid, "liquidation", round(proceeds_total, 8), round(cash, 8), None,
+          f"强制平仓 {closed} 个持仓，还款 {repay:.2f} USDT")
+    conn.execute(
+        "INSERT INTO audit_logs(actor_id, actor_name, action, detail, created_at)"
+        " VALUES(NULL, ?, ?, ?, ?)",
+        ("system", "强制平仓",
+         f"user={uid} 权益={equity:.2f} 市值={mv:.2f} 负债={debt_before:.2f} "
+         f"平仓回款={proceeds_total:.2f} 剩余负债={debt:.2f}", ts))
+    return {
+        "user_id": uid,
+        "closed": closed,
+        "proceeds": round(proceeds_total, 2),
+        "repaid": round(repay, 2),
+        "debt_left": round(debt, 2),
+    }
+
+
 # ---------------------------------------------------------------- 结算
 """结算在币圈是什么
 
@@ -568,6 +867,12 @@ def settle(force: bool = False) -> dict:
             return {"settled": False, "period": key, "day": day,
                     "accounts": 0, "at": db.get_setting("last_settle_at", "")}
 
+        # 结算前先把负债利息计到当前时刻，快照里的总资产才是扣过利息的
+        try:
+            accrue_interest(clock.now())
+        except Exception:
+            pass
+
         # 1) 行情周期基准：只有跨过「日界」才重置，让 24h 涨跌幅从新的一天起算。
         #    结算周期可能是 1 小时，但「24h 高低」不该每小时清零一次，
         #    所以基准重置跟日期走，快照跟结算周期走，两者解耦。
@@ -590,8 +895,10 @@ def settle(force: bool = False) -> dict:
                         " JOIN symbols s ON s.symbol = p.symbol"
                         " WHERE p.user_id = ? AND p.qty > 0", (uid,)).fetchone()
                     market_value = round(float(row[0] or 0), 2)
-                    total = round(float(acc["cash"]) + float(acc["frozen_cash"])
-                                  + market_value, 2)
+                    debt = round(float(acc["debt"] or 0.0), 2)
+                    total = round(round(float(acc["cash"]), 2)
+                                  + round(float(acc["frozen_cash"]), 2)
+                                  + market_value - debt, 2)
                     prev = conn.execute(
                         "SELECT total_asset FROM asset_snapshots WHERE user_id = ?"
                         " AND period < ? ORDER BY period DESC LIMIT 1",
@@ -600,15 +907,15 @@ def settle(force: bool = False) -> dict:
                             else float(acc["initial_capital"] or total))
                     conn.execute(
                         "INSERT INTO asset_snapshots(user_id, period, day, total_asset,"
-                        " cash, frozen_cash, market_value, pnl, created_at)"
-                        " VALUES(?,?,?,?,?,?,?,?,?)"
+                        " cash, frozen_cash, market_value, debt, pnl, created_at)"
+                        " VALUES(?,?,?,?,?,?,?,?,?,?)"
                         " ON CONFLICT(user_id, period) DO UPDATE SET"
                         " total_asset=excluded.total_asset, cash=excluded.cash,"
                         " frozen_cash=excluded.frozen_cash,"
-                        " market_value=excluded.market_value, pnl=excluded.pnl,"
-                        " created_at=excluded.created_at",
+                        " market_value=excluded.market_value, debt=excluded.debt,"
+                        " pnl=excluded.pnl, created_at=excluded.created_at",
                         (uid, key, day, total, round(float(acc["cash"]), 2),
-                         round(float(acc["frozen_cash"]), 2), market_value,
+                         round(float(acc["frozen_cash"]), 2), market_value, debt,
                          round(total - base, 2), ts))
                     accounts += 1
 

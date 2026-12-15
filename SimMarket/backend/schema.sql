@@ -23,14 +23,21 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 -- 资金账户：cash 可用资金 / frozen_cash 挂单冻结资金
+-- 杠杆字段：leverage 账户杠杆倍数；debt 借款本金；total_interest 累计利息；
+--           last_interest_ts 上次计息时间（虚拟时钟 epoch 秒）
+-- 口径：总资产（权益）= cash + frozen_cash + 持仓市值 - debt
 CREATE TABLE IF NOT EXISTS accounts (
-    user_id         INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    cash            REAL    NOT NULL DEFAULT 0,
-    frozen_cash     REAL    NOT NULL DEFAULT 0,
-    initial_capital REAL    NOT NULL DEFAULT 0,
-    realized_pnl    REAL    NOT NULL DEFAULT 0,
-    total_fee       REAL    NOT NULL DEFAULT 0,
-    updated_at      TEXT    NOT NULL
+    user_id          INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    cash             REAL    NOT NULL DEFAULT 0,
+    frozen_cash      REAL    NOT NULL DEFAULT 0,
+    initial_capital  REAL    NOT NULL DEFAULT 0,
+    realized_pnl     REAL    NOT NULL DEFAULT 0,
+    total_fee        REAL    NOT NULL DEFAULT 0,
+    leverage         REAL    NOT NULL DEFAULT 1,
+    debt             REAL    NOT NULL DEFAULT 0,
+    total_interest   REAL    NOT NULL DEFAULT 0,
+    last_interest_ts INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT    NOT NULL
 );
 
 -- ------------------------- 交易对与行情 -------------------------
@@ -117,7 +124,7 @@ CREATE TABLE IF NOT EXISTS positions (
 CREATE TABLE IF NOT EXISTS cash_flows (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id      INTEGER NOT NULL,
-    type         TEXT    NOT NULL,   -- deposit | buy | sell | fee | adjust
+    type         TEXT    NOT NULL,   -- deposit | buy | sell | fee | adjust | borrow | repay | liquidation
     amount       REAL    NOT NULL,   -- 正数入账，负数出账
     balance      REAL    NOT NULL,
     ref_order_id INTEGER,
@@ -142,6 +149,7 @@ CREATE TABLE IF NOT EXISTS asset_snapshots (
     cash         REAL    NOT NULL,
     frozen_cash  REAL    NOT NULL DEFAULT 0,
     market_value REAL    NOT NULL DEFAULT 0,
+    debt         REAL    NOT NULL DEFAULT 0,    -- 期末负债（总资产已扣除）
     pnl          REAL    NOT NULL DEFAULT 0,    -- 相对上一个周期的盈亏
     created_at   TEXT    NOT NULL,
     UNIQUE(user_id, period)

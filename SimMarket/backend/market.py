@@ -247,7 +247,9 @@ class MarketEngine:
             if not self.tick(force=True):
                 break
             try:
+                trading_service.accrue_interest()
                 trading_service.tick_orders(self)
+                trading_service.check_liquidations(self)
                 trading_service.auto_settle()
             except Exception as exc:       # 快进中途出错要留痕，但不能把请求打断
                 self.last_error = f"{type(exc).__name__}: {exc}"
