@@ -291,6 +291,27 @@ tbody tr:last-child td { border-bottom: none; }
 .side-switch button.active-buy { background: var(--up); color: var(--on-up); }
 .side-switch button.active-sell { background: var(--down); color: var(--on-down); }
 
+/* 做多 / 做空 方向切换 */
+.dir-switch {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 2px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  border-radius: var(--r-md); padding: 2px;
+}
+.dir-switch button {
+  padding: 5px 0; border: none; border-radius: var(--r-sm);
+  background: transparent; color: var(--text-faint);
+  font-size: 11.5px; font-weight: 600; font-family: inherit; cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.dir-switch button.active-long { background: var(--accent); color: var(--on-accent); }
+.dir-switch button.active-short { background: var(--warn); color: var(--on-accent); }
+.dir-tag {
+  display: inline-block; padding: 1px 6px; border-radius: var(--r-pill);
+  font-size: 10px; font-weight: 600; white-space: nowrap;
+}
+.dir-tag.long { background: var(--up-soft); color: var(--up); }
+.dir-tag.short { background: var(--warn-soft); color: var(--warn); }
+
 .field { display: flex; flex-direction: column; gap: 3px; }
 .field label { font-size: 10.5px; color: var(--text-faint); }
 .field input, .field select {

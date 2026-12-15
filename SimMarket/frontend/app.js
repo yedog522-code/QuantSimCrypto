@@ -18,6 +18,7 @@
     depth: null,
     klines: [],
     side: 'buy',
+    direction: 'long',       // long 做多 | short 做空
     tab: 'positions',
     clock: null,
     search: '',
@@ -275,6 +276,7 @@
     $('orderPrice').value = '';
     const q = S.quotes[symbol];
     if (q) $('orderPrice').value = q.last;
+    updateSubmitLabel();
     renderMarket();
     renderHead();
     refreshAll(false);
@@ -461,6 +463,8 @@
     $('accCash').textContent = money(acc.cash);
     $('accFrozen').textContent = money(acc.frozen_cash);
     $('accMv').textContent = money(acc.market_value);
+    $('accLong').textContent = money(acc.long_value || 0);
+    $('accShort').textContent = money(acc.short_value || 0);
     $('accPnl').textContent = (acc.total_pnl >= 0 ? '+' : '') + money(acc.total_pnl);
     $('accPnl').className = pnlClass(acc.total_pnl);
     $('accFee').textContent = money(acc.total_fee);
@@ -527,7 +531,7 @@
     box.innerHTML = `
       <table>
         <thead><tr>
-          <th>交易对</th><th class="num">数量</th><th class="num">可用</th>
+          <th>交易对</th><th>方向</th><th class="num">数量</th><th class="num">可用</th>
           <th class="num">成本价</th><th class="num">现价</th><th class="num">市值</th>
           <th class="num">浮动盈亏</th><th class="num">收益率</th>
         </tr></thead>
@@ -535,7 +539,8 @@
         ${rows.map((p) => `
           <tr>
             <td class="mono">${esc(p.symbol)}</td>
-            <td class="num">${qtyText(p.qty)}</td>
+            <td><span class="dir-tag ${p.direction === 'short' ? 'short' : 'long'}">${p.direction === 'short' ? '做空' : '做多'}</span></td>
+            <td class="num">${qtyText(Math.abs(p.qty))}</td>
             <td class="num muted">${qtyText(p.available_qty)}</td>
             <td class="num">${priceText(p.avg_cost)}</td>
             <td class="num">${priceText(p.last)}</td>
@@ -545,6 +550,12 @@
           </tr>`).join('')}
         </tbody>
       </table>`;
+  }
+
+  // 开多 / 平多 / 开空 / 平空 的中文说法
+  function actionText(side, direction) {
+    if (direction === 'short') return side === 'sell' ? '开空' : '平空';
+    return side === 'buy' ? '开多' : '平多';
   }
 
   const STATUS_TEXT = {
@@ -570,7 +581,7 @@
           <tr>
             <td class="mono muted">${esc((o.created_at || '').slice(11))}</td>
             <td class="mono">${esc(o.symbol)}</td>
-            <td class="${o.side === 'buy' ? 'up' : 'down'}">${o.side === 'buy' ? '买入' : '卖出'}</td>
+            <td class="${o.side === 'buy' ? 'up' : 'down'}">${actionText(o.side, o.direction)}</td>
             <td class="muted">${o.type === 'market' ? '市价' : '限价'}</td>
             <td class="num">${priceText(o.price)}</td>
             <td class="num">${qtyText(o.qty)}</td>
@@ -605,7 +616,7 @@
           <tr>
             <td class="mono muted">${esc((t.created_at || '').slice(11))}</td>
             <td class="mono">${esc(t.symbol)}</td>
-            <td class="${t.side === 'buy' ? 'up' : 'down'}">${t.side === 'buy' ? '买入' : '卖出'}</td>
+            <td class="${t.side === 'buy' ? 'up' : 'down'}">${actionText(t.side, t.direction)}</td>
             <td class="num">${priceText(t.price)}</td>
             <td class="num">${qtyText(t.qty)}</td>
             <td class="num">${money(t.amount)}</td>
@@ -632,33 +643,56 @@
     $('orderAmount').textContent = price && qty ? money(price * qty) : '—';
   }
 
+  function updateSubmitLabel() {
+    const submit = $('orderSubmit');
+    submit.className = 'submit' + (S.side === 'sell' ? ' sell' : '');
+    const act = S.direction === 'short'
+      ? (S.side === 'sell' ? '卖出开空' : '买入平空')
+      : (S.side === 'buy' ? '买入开多' : '卖出平多');
+    submit.textContent = `${act} ${S.symbol.split('/')[0]}`;
+  }
+
   function setSide(side) {
     S.side = side;
     document.querySelectorAll('#sideSwitch button').forEach((btn) => {
       btn.className = btn.dataset.side === side
         ? (side === 'buy' ? 'active-buy' : 'active-sell') : '';
     });
-    const submit = $('orderSubmit');
-    submit.className = 'submit' + (side === 'sell' ? ' sell' : '');
-    submit.textContent = (side === 'buy' ? '买入 ' : '卖出 ') +
-      S.symbol.split('/')[0];
+    updateSubmitLabel();
+  }
+
+  function setDirection(dir) {
+    S.direction = dir === 'short' ? 'short' : 'long';
+    document.querySelectorAll('#dirSwitch button').forEach((btn) => {
+      btn.className = btn.dataset.dir === S.direction
+        ? (S.direction === 'long' ? 'active-long' : 'active-short') : '';
+    });
+    // 切到做空时默认「卖出=开空」，切回做多时默认「买入=开多」
+    setSide(S.direction === 'short' ? 'sell' : 'buy');
   }
 
   function fillPercent(ratio) {
     const price = Number($('orderPrice').value) || (S.quotes[S.symbol] || {}).last || 0;
     if (!price || !S.account) return;
-    if (S.side === 'buy') {
-      // 买入预算按「可用现金 × 杠杆」算：加杠杆后 100% 就是满杠杆买入；
-      // 但单笔不能超过交易所上限（100x 时很容易顶到 200 万）
-      const leverage = Number(S.account.leverage || 1);
-      const maxOrder = Number(S.account.max_order_notional || Infinity);
-      const budget = Math.min(S.account.cash * leverage * ratio, maxOrder);
-      const qty = budget / price * 0.998;
-      $('orderQty').value = Number(qty.toFixed(6));
+    const acc = S.account;
+    const maxOrder = Number(acc.max_order_notional || Infinity);
+    const findPos = (long) => (acc.positions || []).find(
+      (p) => p.symbol === S.symbol && (long ? p.qty > 0 : p.qty < 0));
+    if (S.direction === 'long' && S.side === 'buy') {
+      // 买入开多：可用现金 × 杠杆，受单笔最大名义金额限制
+      const leverage = Number(acc.leverage || 1);
+      const budget = Math.min(acc.cash * leverage * ratio, maxOrder);
+      $('orderQty').value = Number((budget / price * 0.998).toFixed(6));
+    } else if (S.direction === 'long' && S.side === 'sell') {
+      const pos = findPos(true);
+      $('orderQty').value = Number(((pos ? pos.available_qty : 0) * ratio).toFixed(8));
+    } else if (S.direction === 'short' && S.side === 'sell') {
+      // 卖出开空：按「可用保证金 × 杠杆」算可开名义，受单笔上限限制
+      const budget = Math.min(Number(acc.buying_power || 0) * ratio, maxOrder);
+      $('orderQty').value = Number((budget / price * 0.998).toFixed(6));
     } else {
-      const pos = (S.account.positions || []).find((p) => p.symbol === S.symbol);
-      const qty = (pos ? pos.available_qty : 0) * ratio;
-      $('orderQty').value = Number(qty.toFixed(8));
+      const pos = findPos(false);
+      $('orderQty').value = Number(((pos ? pos.available_qty : 0) * ratio).toFixed(8));
     }
     updateAmount();
   }
@@ -677,7 +711,7 @@
     try {
       const res = await api('/api/orders', {
         method: 'POST',
-        body: { symbol: S.symbol, side: S.side, type, price, qty },
+        body: { symbol: S.symbol, side: S.side, direction: S.direction, type, price, qty },
       });
       const o = res.order || {};
       const status = STATUS_TEXT[o.status] || o.status;
@@ -765,6 +799,9 @@
 
   function bindEvents() {
     $('orderForm').addEventListener('submit', submitOrder);
+    document.querySelectorAll('#dirSwitch button').forEach((btn) => {
+      btn.addEventListener('click', () => setDirection(btn.dataset.dir));
+    });
     document.querySelectorAll('#sideSwitch button').forEach((btn) => {
       btn.addEventListener('click', () => setSide(btn.dataset.side));
     });

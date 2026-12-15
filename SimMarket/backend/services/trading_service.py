@@ -86,47 +86,70 @@ def get_account(user_id: int) -> dict:
     if not account:
         raise ApiError("账户不存在", 404, "no_account")
 
+    # 持仓 qty 带符号：正数 = 多头，负数 = 空头
     positions = db.query_all(
         "SELECT p.*, s.name, s.last_price FROM positions p"
         " LEFT JOIN symbols s ON s.symbol = p.symbol"
-        " WHERE p.user_id = ? AND p.qty > 0 ORDER BY p.qty * s.last_price DESC",
+        " WHERE p.user_id = ? AND p.qty != 0"
+        " ORDER BY ABS(p.qty) * COALESCE(s.last_price, p.avg_cost) DESC",
         (user_id,))
 
-    market_value = 0.0
+    long_value = 0.0
+    short_value = 0.0
     pos_out = []
     for row in positions:
+        qty = float(row["qty"])
         last = row["last_price"] or row["avg_cost"]
-        value = round(last * row["qty"], 2)
-        market_value += value
-        cost = row["avg_cost"] * row["qty"]
+        value = round(last * qty, 2)          # 空头为负数
+        if qty > 0:
+            long_value += value
+        else:
+            short_value += -value
+        abs_qty = abs(qty)
+        cost = row["avg_cost"] * abs_qty
+        if qty > 0:
+            pnl = round(value - cost, 2)
+        else:
+            pnl = round((row["avg_cost"] - last) * abs_qty, 2)
         pos_out.append({
             "symbol": row["symbol"],
             "name": row["name"] or row["symbol"],
-            "qty": _round_qty(row["qty"]),
-            "available_qty": _round_qty(row["qty"] - row["frozen_qty"]),
+            "direction": "long" if qty > 0 else "short",
+            "qty": _round_qty(qty),                 # 带符号：空头为负
+            "abs_qty": _round_qty(abs_qty),
+            "available_qty": _round_qty(max(0.0, abs_qty - row["frozen_qty"])),
             "frozen_qty": _round_qty(row["frozen_qty"]),
             "avg_cost": round(row["avg_cost"], 8),
             "last": round(last, 8),
-            "market_value": value,
-            "pnl": round(value - cost, 2),
-            "pnl_pct": round((value / cost - 1) * 100, 2) if cost else 0.0,
+            "market_value": value,                  # 带符号：空头为负
+            "pnl": pnl,
+            "pnl_pct": round(pnl / cost * 100, 2) if cost else 0.0,
         })
 
-    # 用「按分取整后的分项」相加，保证界面上 总资产 = 可用 + 冻结 + 市值 - 负债 严格成立
+    # 用「按分取整后的分项」相加，保证界面上 总资产 = 可用 + 冻结 + 市值(净) - 负债 严格成立
     # （直接对未取整的合计 round 会出现 5000669.07 vs 5000669.06 这种 1 分钱差）
     cash_r = round(account["cash"], 2)
     frozen_r = round(account["frozen_cash"], 2)
-    market_value = round(market_value, 2)
+    long_value = round(long_value, 2)
+    short_value = round(short_value, 2)
+    market_value = round(long_value - short_value, 2)      # 净市值（空头为负）
+    gross_value = round(long_value + short_value, 2)       # 总敞口（多空绝对值之和）
     debt_r = round(max(0.0, float(account.get("debt") or 0.0)), 2)
     leverage = max(1.0, float(account.get("leverage") or config.DEFAULT_LEVERAGE))
     total = round(cash_r + frozen_r + market_value - debt_r, 2)
     initial = account["initial_capital"] or 1.0
-    # 保证金率 = 权益 / 持仓市值；没有持仓时无意义，返回 None
-    margin_ratio = round(total / market_value * 100, 2) if market_value > 0 else None
+    # 保证金率 = 权益 / 总敞口；没有持仓时无意义，返回 None
+    margin_ratio = round(total / gross_value * 100, 2) if gross_value > 0 else None
+    # 可用保证金 = 权益 - (总敞口 + 未成交开仓单名义) / 杠杆
+    pending = _pending_open_notional_db(user_id)
+    available_margin = max(0.0, total - (gross_value + pending) / leverage)
     return {
         "cash": cash_r,
         "frozen_cash": frozen_r,
         "market_value": market_value,
+        "long_value": long_value,
+        "short_value": short_value,
+        "gross_value": gross_value,
         "total_asset": total,
         "initial_capital": round(account["initial_capital"], 2),
         "total_pnl": round(total - account["initial_capital"], 2),
@@ -141,13 +164,30 @@ def get_account(user_id: int) -> dict:
         "debt": debt_r,
         "total_interest": round(float(account.get("total_interest") or 0.0), 4),
         "margin_ratio": margin_ratio,
-        # 可用现金按当前杠杆还能开出的名义仓位（不含手续费，仅作界面提示）
-        "buying_power": round(cash_r * leverage, 2),
+        "available_margin": round(available_margin, 2),
+        # 当前可用保证金按杠杆还能开出的名义仓位（不含手续费，仅作界面提示）
+        "buying_power": round(available_margin * leverage, 2),
         "max_leverage": config.effective_max_leverage(),
         "max_order_notional": config.MAX_ORDER_NOTIONAL,
         "borrow_rate_daily": config.BORROW_RATE_DAILY,
         "maintenance_ratio": config.MAINTENANCE_MARGIN_RATIO,
     }
+
+
+def _pending_open_notional_db(user_id: int) -> float:
+    """未成交的「开仓/加仓」委托占用的名义金额（用于计算可用保证金）。"""
+    rows = db.query_all(
+        "SELECT side, direction, price, qty, filled_qty FROM orders"
+        " WHERE user_id = ? AND status IN ('pending','partial')", (user_id,))
+    total = 0.0
+    for o in rows:
+        opening = ((o["direction"] or "long") == "long" and o["side"] == "buy") or \
+                  ((o["direction"] or "long") == "short" and o["side"] == "sell")
+        if not opening:
+            continue
+        remaining = max(0.0, float(o["qty"] or 0.0) - float(o["filled_qty"] or 0.0))
+        total += remaining * float(o["price"] or 0.0)
+    return total
 
 
 def _touch_account(conn, user_id: int) -> None:
@@ -222,17 +262,20 @@ def set_leverage(user_id: int, leverage) -> dict:
         if not account:
             raise ApiError("账户不存在", 404, "no_account")
         debt = max(0.0, float(account["debt"] or 0.0))
-        if debt > 1e-9 and value < float(account["leverage"] or 1.0):
+        if value < float(account["leverage"] or 1.0):
+            # 降杠杆：当前持仓（多空都算）按新杠杆需要的保证金不能超过权益
             row = conn.execute(
-                "SELECT COALESCE(SUM(p.qty * s.last_price), 0) FROM positions p"
+                "SELECT COALESCE(SUM(ABS(p.qty) * s.last_price), 0) gross,"
+                " COALESCE(SUM(p.qty * s.last_price), 0) net FROM positions p"
                 " JOIN symbols s ON s.symbol = p.symbol"
-                " WHERE p.user_id = ? AND p.qty > 0", (user_id,)).fetchone()
-            mv = float(row[0] or 0.0)
+                " WHERE p.user_id = ? AND p.qty != 0", (user_id,)).fetchone()
+            gross = float(row["gross"] or 0.0)
+            net = float(row["net"] or 0.0)
             equity = (float(account["cash"] or 0.0)
-                      + float(account["frozen_cash"] or 0.0) + mv - debt)
-            if mv > 0 and equity < mv / value - 1e-6:
+                      + float(account["frozen_cash"] or 0.0) + net - debt)
+            if gross > 0 and equity < gross / value - 1e-6:
                 raise ApiError(
-                    f"当前持仓按 {value:g} 倍杠杆需要保证金 {mv / value:,.2f} USDT，"
+                    f"当前持仓按 {value:g} 倍杠杆需要保证金 {gross / value:,.2f} USDT，"
                     f"账户权益只有 {equity:,.2f}，请先减仓或还款再降杠杆",
                     400, "leverage_too_low")
         conn.execute("UPDATE accounts SET leverage = ?, updated_at = ? WHERE user_id = ?",
@@ -241,10 +284,69 @@ def set_leverage(user_id: int, leverage) -> dict:
 
 
 # ---------------------------------------------------------------- 下单
+def _account_metrics(conn, user_id: int, market: MarketEngine) -> dict:
+    """事务内计算账户保证金指标（多空双向，含未成交开仓单占用）。
+
+    权益 = 可用现金 + 挂单冻结 + 净持仓市值（多头为正、空头为负） - 负债
+    总敞口 = Σ|持仓数量| × 最新价
+    可用保证金 = 权益 - (总敞口 + 未成交开仓单名义) / 杠杆
+    """
+    acc = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
+                       (user_id,)).fetchone()
+    if not acc:
+        return {}
+    rows = conn.execute(
+        "SELECT p.symbol, p.qty, p.avg_cost, s.last_price FROM positions p"
+        " LEFT JOIN symbols s ON s.symbol = p.symbol"
+        " WHERE p.user_id = ? AND p.qty != 0", (user_id,)).fetchall()
+    long_value = 0.0
+    short_value = 0.0
+    for r in rows:
+        qty = float(r["qty"] or 0.0)
+        price = float(r["last_price"] or 0.0)
+        if price <= 0:
+            price = float(market.last_price(r["symbol"]) or 0.0)
+        if price <= 0:
+            price = float(r["avg_cost"] or 0.0)
+        value = price * abs(qty)
+        if qty > 0:
+            long_value += value
+        else:
+            short_value += value
+    pending = 0.0
+    for o in conn.execute(
+            "SELECT side, direction, price, qty, filled_qty FROM orders"
+            " WHERE user_id = ? AND status IN ('pending','partial')",
+            (user_id,)).fetchall():
+        opening = ((o["direction"] or "long") == "long" and o["side"] == "buy") or \
+                  ((o["direction"] or "long") == "short" and o["side"] == "sell")
+        if not opening:
+            continue
+        remaining = max(0.0, float(o["qty"] or 0.0) - float(o["filled_qty"] or 0.0))
+        pending += remaining * float(o["price"] or 0.0)
+    leverage = max(1.0, float(acc["leverage"] or config.DEFAULT_LEVERAGE))
+    cash = float(acc["cash"] or 0.0)
+    frozen = float(acc["frozen_cash"] or 0.0)
+    debt = float(acc["debt"] or 0.0)
+    net_mv = long_value - short_value
+    equity = cash + frozen + net_mv - debt
+    gross = long_value + short_value
+    available = max(0.0, equity - (gross + pending) / leverage)
+    return {
+        "account": acc, "leverage": leverage,
+        "cash": cash, "frozen_cash": frozen, "debt": debt,
+        "long_value": long_value, "short_value": short_value,
+        "gross_value": gross, "net_market_value": net_mv,
+        "equity": equity, "pending_notional": pending,
+        "available_margin": available,
+    }
+
+
 def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
     symbol = str(payload.get("symbol") or "").strip()
     side = str(payload.get("side") or "").strip().lower()
     order_type = str(payload.get("type") or "limit").strip().lower()
+    raw_dir = str(payload.get("direction") or "").strip().lower()
     try:
         qty = _round_qty(float(payload.get("qty")))
     except (TypeError, ValueError):
@@ -258,6 +360,8 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
         raise ApiError(f"不支持的交易对：{symbol}", 404, "bad_symbol")
     if side not in ("buy", "sell"):
         raise ApiError("买卖方向只能是 buy 或 sell", 400, "bad_side")
+    if raw_dir not in ("", "long", "short"):
+        raise ApiError("交易方向只能是 long（做多）或 short（做空）", 400, "bad_direction")
     if order_type not in ("limit", "market"):
         raise ApiError("委托类型只能是 limit 或 market", 400, "bad_type")
     if qty <= 0:
@@ -282,23 +386,39 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
                                (user_id,)).fetchone()
         if not account:
             raise ApiError("账户不存在", 404, "no_account")
+        pos = conn.execute(
+            "SELECT * FROM positions WHERE user_id = ? AND symbol = ?",
+            (user_id, symbol)).fetchone()
+        pos_qty = float(pos["qty"]) if pos else 0.0
 
-        # ---------- 冻结 ----------
+        # 不传 direction 时按现有持仓推断（兼容旧接口：老用户默认做多）
+        direction = raw_dir
+        if not direction:
+            if pos_qty < -1e-12:
+                direction = "short"
+            else:
+                direction = "long"
+
+        metrics = _account_metrics(conn, user_id, market)
+        leverage = metrics["leverage"]
+        available_margin = metrics["available_margin"]
+        fee_est = notional * config.TAKER_FEE
+
+        # ---------- 冻结 / 保证金校验 ----------
         frozen_amount = 0.0
-        if side == "buy":
-            leverage = max(1.0, float(account["leverage"] or config.DEFAULT_LEVERAGE))
-            fee_est = notional * config.TAKER_FEE
+        if side == "buy" and direction == "long":
+            # 开多 / 加多：冻结全额（自有现金不足时差额自动借入）
+            if pos_qty < -1e-12:
+                raise ApiError("当前持有空头仓位，请先平空再做多", 400, "position_conflict")
             need = round(notional + fee_est, 8)
-            # 自有保证金 = 名义金额 / 杠杆 + 手续费；不够就拒绝，不能拿借来的钱当保证金
             own_margin = notional / leverage + fee_est
-            if account["cash"] + 1e-9 < own_margin:
+            if available_margin + 1e-9 < own_margin:
                 raise ApiError(
                     f"可用保证金不足：{leverage:g} 倍杠杆下本单需要保证金 "
                     f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
-                    f"可用 {account['cash']:,.2f}；当前最多可开约 "
-                    f"{account['cash'] * leverage:,.2f} USDT 名义仓位",
+                    f"可用 {available_margin:,.2f}；当前最多可开约 "
+                    f"{available_margin * leverage:,.2f} USDT 名义仓位",
                     400, "insufficient_cash")
-            # 自有现金不够全额时差额自动借入（计入负债）；还款在卖出/撤单时自动完成
             borrow = max(0.0, need - float(account["cash"]))
             old_debt = float(account["debt"] or 0.0)
             new_debt = round(old_debt + borrow, 8)
@@ -314,25 +434,56 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
             if borrow > 1e-9:
                 _flow(conn, user_id, "borrow", borrow, new_cash, None,
                       f"杠杆借入（{leverage:g}x）{borrow:.2f} USDT")
-        else:
-            pos = conn.execute(
-                "SELECT * FROM positions WHERE user_id = ? AND symbol = ?",
-                (user_id, symbol)).fetchone()
-            available = (pos["qty"] - pos["frozen_qty"]) if pos else 0.0
+        elif side == "sell" and direction == "long":
+            # 平多 / 减多：冻结要卖出的币
+            if pos_qty <= 1e-12:
+                raise ApiError("没有可卖出的多头持仓（要做空请选择做空方向）",
+                               400, "insufficient_position")
+            available = pos_qty - float(pos["frozen_qty"] or 0.0)
             if available + 1e-9 < qty:
                 raise ApiError(
                     f"可用持仓不足：需要 {qty:g}，可用 {max(0.0, available):g}",
                     400, "insufficient_position")
-            if pos:
-                conn.execute(
-                    "UPDATE positions SET frozen_qty = frozen_qty + ?, updated_at = ?"
-                    " WHERE id = ?", (qty, db.now_str(), pos["id"]))
+            conn.execute(
+                "UPDATE positions SET frozen_qty = frozen_qty + ?, updated_at = ?"
+                " WHERE id = ?", (qty, db.now_str(), pos["id"]))
+        elif side == "sell" and direction == "short":
+            # 开空 / 加空：不冻结现金，保证金占用由未成交开仓单名义计入可用保证金
+            if pos_qty > 1e-12:
+                raise ApiError("当前持有多头仓位，请先平多再做空", 400, "position_conflict")
+            own_margin = notional / leverage + fee_est
+            if available_margin + 1e-9 < own_margin:
+                raise ApiError(
+                    f"可用保证金不足：{leverage:g} 倍杠杆下本单做空需要保证金 "
+                    f"{own_margin:,.2f} USDT（名义 {notional:,.2f} / {leverage:g} + 手续费），"
+                    f"可用 {available_margin:,.2f}；当前最多可开约 "
+                    f"{available_margin * leverage:,.2f} USDT 名义仓位",
+                    400, "insufficient_cash")
+        else:
+            # 平空 / 减空（buy + short）：冻结要支付的现金
+            if pos_qty >= -1e-12:
+                raise ApiError("没有可平仓的空头持仓", 400, "insufficient_position")
+            available = abs(pos_qty) - float(pos["frozen_qty"] or 0.0)
+            if available + 1e-9 < qty:
+                raise ApiError(
+                    f"可平空数量不足：需要 {qty:g}，可平 {max(0.0, available):g}",
+                    400, "insufficient_position")
+            need = round(notional + fee_est, 8)
+            if float(account["cash"]) + 1e-9 < need:
+                raise ApiError(
+                    f"可用资金不足：平空需要 {need:,.2f} USDT，"
+                    f"可用 {float(account['cash']):,.2f}", 400, "insufficient_cash")
+            frozen_amount = need
+            conn.execute(
+                "UPDATE accounts SET cash = cash - ?, frozen_cash = frozen_cash + ?,"
+                " updated_at = ? WHERE user_id = ?",
+                (frozen_amount, frozen_amount, db.now_str(), user_id))
 
         cur = conn.execute(
-            "INSERT INTO orders(user_id, symbol, side, type, price, qty, filled_qty,"
-            " avg_fill_price, filled_amount, fee, status, reject_reason, created_at,"
-            " updated_at) VALUES(?,?,?,?,?,?,0,0,0,0,'pending','',?,?)",
-            (user_id, symbol, side, order_type, round(ref_price, 8), qty,
+            "INSERT INTO orders(user_id, symbol, side, direction, type, price, qty,"
+            " filled_qty, avg_fill_price, filled_amount, fee, status, reject_reason,"
+            " created_at, updated_at) VALUES(?,?,?,?,?,?,?,0,0,0,0,'pending','',?,?)",
+            (user_id, symbol, side, direction, order_type, round(ref_price, 8), qty,
              db.now_str(), db.now_str()))
         order_id = cur.lastrowid
 
@@ -342,7 +493,7 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
         fills, remaining = _match(side, qty, book, limit, "taker", f"{order_id}")
 
         for fill in fills:
-            _settle_fill(conn, user_id, order_id, symbol, side, fill,
+            _settle_fill(conn, user_id, order_id, symbol, side, direction, fill,
                          frozen_amount / qty if qty else 0.0)
 
         filled_qty = sum(f["qty"] for f in fills)
@@ -352,13 +503,14 @@ def place_order(user_id: int, payload: dict, market: MarketEngine) -> dict:
         # ---------- 收尾 ----------
         if order_type == "market":
             if filled_qty <= 0:
-                _release_all(conn, user_id, order_id, symbol, side, qty, frozen_amount)
+                _release_all(conn, user_id, order_id, symbol, side, direction,
+                             qty, frozen_amount)
                 conn.execute(
                     "UPDATE orders SET status='cancelled', reject_reason=?, updated_at=?"
                     " WHERE id=?", ("盘口深度不足，未能成交", db.now_str(), order_id))
             elif remaining > 1e-9:
-                _release_all(conn, user_id, order_id, symbol, side, remaining,
-                             frozen_amount * remaining / qty)
+                _release_all(conn, user_id, order_id, symbol, side, direction,
+                             remaining, frozen_amount * remaining / qty)
                 conn.execute(
                     "UPDATE orders SET status='partial', reject_reason=?, updated_at=?"
                     " WHERE id=?", ("盘口深度不足，剩余部分作废", db.now_str(), order_id))
@@ -397,8 +549,15 @@ def _update_order_progress(conn, order_id: int) -> None:
 
 
 def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
-                 fill: dict, frozen_per_unit: float) -> None:
-    """结算一笔成交：改资金、改持仓、记流水、记成交。"""
+                 direction: str, fill: dict, frozen_per_unit: float) -> None:
+    """结算一笔成交：改资金、改持仓、记流水、记成交。
+
+    direction + side 四种组合：
+        long  + buy  → 开多/加多（可能借入 USDT）
+        long  + sell → 平多/减多
+        short + sell → 开空/加空（收到卖出回款，持仓记为负数）
+        short + buy  → 平空/减空（用现金买回，结算空头盈亏）
+    """
     price = float(fill["price"])
     qty = float(fill["qty"])
     amount = price * qty
@@ -406,9 +565,11 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
 
     account = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
                            (user_id,)).fetchone()
+    pos = conn.execute("SELECT * FROM positions WHERE user_id=? AND symbol=?",
+                       (user_id, symbol)).fetchone()
 
     if side == "buy":
-        # 下单时钱已经从「可用」挪到「冻结」，成交只能从冻结里扣。
+        # 买单（开多 / 平空）：下单时钱已经从「可用」挪到「冻结」，成交从冻结里扣。
         # 如果实际成交价优于挂单价，冻结多出来的部分要退回可用；
         # 如果成交价更差（市价单吃穿深度），差额从可用里补。
         release = frozen_per_unit * qty
@@ -429,45 +590,94 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
             "UPDATE accounts SET cash=?, frozen_cash=?, debt=?, total_fee=total_fee+?,"
             " updated_at=? WHERE user_id=?",
             (round(cash, 8), round(frozen, 8), round(debt, 8), fee, db.now_str(), user_id))
-        _flow(conn, user_id, "buy", -pay, cash, order_id,
-              f"买入 {symbol} {qty:g} @ {price:g}")
 
-        pos = conn.execute("SELECT * FROM positions WHERE user_id=? AND symbol=?",
-                           (user_id, symbol)).fetchone()
-        if pos:
-            new_qty = pos["qty"] + qty
-            new_cost = (pos["avg_cost"] * pos["qty"] + amount + fee) / new_qty
-            conn.execute(
-                "UPDATE positions SET qty=?, avg_cost=?, updated_at=? WHERE id=?",
-                (_round_qty(new_qty), round(new_cost, 8), db.now_str(), pos["id"]))
+        if direction == "long":
+            _flow(conn, user_id, "buy", -pay, cash, order_id,
+                  f"买入开多 {symbol} {qty:g} @ {price:g}")
+            if pos and float(pos["qty"] or 0.0) > 0:
+                new_qty = pos["qty"] + qty
+                new_cost = (pos["avg_cost"] * pos["qty"] + amount + fee) / new_qty
+                conn.execute(
+                    "UPDATE positions SET qty=?, avg_cost=?, updated_at=? WHERE id=?",
+                    (_round_qty(new_qty), round(new_cost, 8), db.now_str(), pos["id"]))
+            elif pos:
+                conn.execute(
+                    "UPDATE positions SET qty=?, frozen_qty=0, avg_cost=?, opened_at=?,"
+                    " updated_at=? WHERE id=?",
+                    (_round_qty(qty), round((amount + fee) / qty, 8), db.now_str(),
+                     db.now_str(), pos["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO positions(user_id, symbol, qty, frozen_qty, avg_cost,"
+                    " realized_pnl, opened_at, updated_at) VALUES(?,?,?,0,?,0,?,?)",
+                    (user_id, symbol, _round_qty(qty), round((amount + fee) / qty, 8),
+                     db.now_str(), db.now_str()))
         else:
+            # 平空 / 减空：用现金买回，结算空头已实现盈亏
+            if not pos or float(pos["qty"] or 0.0) >= -1e-12:
+                raise ApiError("空头持仓记录丢失，无法平空", 500, "position_lost")
+            _flow(conn, user_id, "buy", -pay, cash, order_id,
+                  f"买入平空 {symbol} {qty:g} @ {price:g}")
+            realized = (float(pos["avg_cost"]) - price) * qty - fee
+            new_qty = float(pos["qty"]) + qty
+            if abs(new_qty) <= 1e-9:
+                new_qty = 0.0
             conn.execute(
-                "INSERT INTO positions(user_id, symbol, qty, frozen_qty, avg_cost,"
-                " realized_pnl, opened_at, updated_at) VALUES(?,?,?,0,?,0,?,?)",
-                (user_id, symbol, _round_qty(qty), round((amount + fee) / qty, 8),
-                 db.now_str(), db.now_str()))
+                "UPDATE positions SET qty=?, realized_pnl=realized_pnl+?, updated_at=?"
+                " WHERE id=?",
+                (_round_qty(new_qty), round(realized, 8), db.now_str(), pos["id"]))
+            conn.execute(
+                "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
+                (round(realized, 8), user_id))
     else:
-        cash = account["cash"] + amount - fee
-        conn.execute(
-            "UPDATE accounts SET cash=?, total_fee=total_fee+?,"
-            " realized_pnl=realized_pnl+?, updated_at=? WHERE user_id=?",
-            (round(cash, 8), fee, 0.0, db.now_str(), user_id))
-        _flow(conn, user_id, "sell", amount - fee, cash, order_id,
-              f"卖出 {symbol} {qty:g} @ {price:g}")
-
-        pos = conn.execute("SELECT * FROM positions WHERE user_id=? AND symbol=?",
-                           (user_id, symbol)).fetchone()
-        if not pos:
-            raise ApiError("持仓记录丢失，无法卖出", 500, "position_lost")
-        realized = (price - pos["avg_cost"]) * qty - fee
-        new_qty = max(0.0, pos["qty"] - qty)
-        conn.execute(
-            "UPDATE positions SET qty=?, frozen_qty=MAX(0, frozen_qty - ?),"
-            " realized_pnl=realized_pnl+?, updated_at=? WHERE id=?",
-            (_round_qty(new_qty), qty, round(realized, 8), db.now_str(), pos["id"]))
-        conn.execute(
-            "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
-            (round(realized, 8), user_id))
+        # 卖单（平多 / 开空）
+        if direction == "long":
+            cash = account["cash"] + amount - fee
+            conn.execute(
+                "UPDATE accounts SET cash=?, total_fee=total_fee+?,"
+                " updated_at=? WHERE user_id=?",
+                (round(cash, 8), fee, db.now_str(), user_id))
+            _flow(conn, user_id, "sell", amount - fee, cash, order_id,
+                  f"卖出平多 {symbol} {qty:g} @ {price:g}")
+            if not pos or float(pos["qty"] or 0.0) <= 1e-12:
+                raise ApiError("多头持仓记录丢失，无法卖出", 500, "position_lost")
+            realized = (price - float(pos["avg_cost"])) * qty - fee
+            new_qty = max(0.0, float(pos["qty"]) - qty)
+            conn.execute(
+                "UPDATE positions SET qty=?, frozen_qty=MAX(0, frozen_qty - ?),"
+                " realized_pnl=realized_pnl+?, updated_at=? WHERE id=?",
+                (_round_qty(new_qty), qty, round(realized, 8), db.now_str(), pos["id"]))
+            conn.execute(
+                "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
+                (round(realized, 8), user_id))
+        else:
+            # 开空 / 加空：卖出借来的币，回款入账，持仓记为负数
+            cash = account["cash"] + amount - fee
+            conn.execute(
+                "UPDATE accounts SET cash=?, total_fee=total_fee+?,"
+                " updated_at=? WHERE user_id=?",
+                (round(cash, 8), fee, db.now_str(), user_id))
+            _flow(conn, user_id, "sell", amount - fee, cash, order_id,
+                  f"卖出开空 {symbol} {qty:g} @ {price:g}")
+            if pos and float(pos["qty"] or 0.0) < -1e-12:
+                old_abs = abs(float(pos["qty"]))
+                new_abs = old_abs + qty
+                new_cost = (float(pos["avg_cost"]) * old_abs + price * qty) / new_abs
+                conn.execute(
+                    "UPDATE positions SET qty=?, avg_cost=?, updated_at=? WHERE id=?",
+                    (_round_qty(-new_abs), round(new_cost, 8), db.now_str(), pos["id"]))
+            elif pos:
+                conn.execute(
+                    "UPDATE positions SET qty=?, frozen_qty=0, avg_cost=?, opened_at=?,"
+                    " updated_at=? WHERE id=?",
+                    (_round_qty(-qty), round(price, 8), db.now_str(), db.now_str(),
+                     pos["id"]))
+            else:
+                conn.execute(
+                    "INSERT INTO positions(user_id, symbol, qty, frozen_qty, avg_cost,"
+                    " realized_pnl, opened_at, updated_at) VALUES(?,?,?,0,?,0,?,?)",
+                    (user_id, symbol, _round_qty(-qty), round(price, 8),
+                     db.now_str(), db.now_str()))
 
     conn.execute(
         "INSERT INTO trades(order_id, user_id, symbol, side, price, qty, amount, fee,"
@@ -480,7 +690,7 @@ def _settle_fill(conn, user_id: int, order_id: int, symbol: str, side: str,
 
 
 def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
-                 qty: float, frozen_amount: float) -> None:
+                 direction: str, qty: float, frozen_amount: float) -> None:
     """订单结束时释放剩余冻结。"""
     if side == "buy":
         if frozen_amount > 0:
@@ -491,7 +701,8 @@ def _release_all(conn, user_id: int, order_id: int, symbol: str, side: str,
                  db.now_str(), user_id))
             # 买单撤销 / 未成交部分释放出来的钱，先拿去还杠杆借款
             _repay_debt(conn, user_id)
-    else:
+    elif direction == "long":
+        # 只有多头卖出挂单才冻结币量；开空挂单不冻结
         if qty > 0:
             conn.execute(
                 "UPDATE positions SET frozen_qty = MAX(0, frozen_qty - ?),"
@@ -535,7 +746,8 @@ def tick_orders(market: MarketEngine) -> None:
 
             for fill in fills:
                 _settle_fill(conn, fresh["user_id"], fresh["id"], symbol,
-                             fresh["side"], fill, frozen_per_unit)
+                             fresh["side"], fresh["direction"] or "long",
+                             fill, frozen_per_unit)
             _update_order_progress(conn, fresh["id"])
 
             updated = conn.execute("SELECT * FROM orders WHERE id = ?",
@@ -547,7 +759,7 @@ def tick_orders(market: MarketEngine) -> None:
                 if fresh["side"] == "buy":
                     leftover = fresh["price"] * (1 + config.TAKER_FEE) * left
                     _release_all(conn, fresh["user_id"], fresh["id"], symbol,
-                                 "buy", left, leftover)
+                                 "buy", fresh["direction"] or "long", left, leftover)
             else:
                 conn.execute(
                     "UPDATE orders SET status='partial', updated_at=? WHERE id=?",
@@ -565,11 +777,14 @@ def cancel_order(user_id: int, order_id: int) -> dict:
             raise ApiError("该委托已结束，无法撤销", 400, "not_cancellable")
 
         remaining = row["qty"] - row["filled_qty"]
+        direction = row["direction"] or "long"
         if row["side"] == "buy":
             frozen = row["price"] * (1 + config.TAKER_FEE) * remaining
-            _release_all(conn, user_id, order_id, row["symbol"], "buy", remaining, frozen)
+            _release_all(conn, user_id, order_id, row["symbol"], "buy",
+                         direction, remaining, frozen)
         else:
-            _release_all(conn, user_id, order_id, row["symbol"], "sell", remaining, 0.0)
+            _release_all(conn, user_id, order_id, row["symbol"], "sell",
+                         direction, remaining, 0.0)
 
         status = "partial" if row["filled_qty"] > 0 else "cancelled"
         conn.execute(
@@ -588,6 +803,7 @@ def _order_dict(row) -> dict:
         "id": row["id"],
         "symbol": row["symbol"],
         "side": row["side"],
+        "direction": (row["direction"] if "direction" in row.keys() else "long") or "long",
         "type": row["type"],
         "price": round(float(row["price"]), 8),
         "qty": _round_qty(row["qty"]),
@@ -619,13 +835,16 @@ def list_open_orders(user_id: int) -> list[dict]:
 
 def list_trades(user_id: int, limit: int = 60) -> list[dict]:
     rows = db.query_all(
-        "SELECT * FROM trades WHERE user_id = ? ORDER BY id DESC LIMIT ?",
+        "SELECT t.*, COALESCE(o.direction, 'long') AS direction FROM trades t"
+        " LEFT JOIN orders o ON o.id = t.order_id"
+        " WHERE t.user_id = ? ORDER BY t.id DESC LIMIT ?",
         (user_id, max(1, int(limit))))
     return [{
         "id": r["id"],
         "order_id": r["order_id"],
         "symbol": r["symbol"],
         "side": r["side"],
+        "direction": r["direction"] or "long",
         "price": round(r["price"], 8),
         "qty": _round_qty(r["qty"]),
         "amount": round(r["amount"], 2),
@@ -688,13 +907,14 @@ def accrue_interest(now: int | None = None) -> int:
 
 
 def check_liquidations(market: MarketEngine) -> list[dict]:
-    """强平检查：有负债且「权益 / 持仓市值」低于维持保证金率的账户强制平仓。
+    """强平检查：有持仓且「权益 / 总敞口」低于维持保证金率的账户强制平仓。
 
-    权益 = 可用现金 + 挂单冻结 + 持仓市值 - 负债。
-    触发线：权益 < 持仓市值 × MAINTENANCE_MARGIN_RATIO（默认 0.5%）。
-    3 倍满仓约在价格下跌 33% 时触发，10 倍约 9.5%，100 倍约 0.5%。
+    权益 = 可用现金 + 挂单冻结 + 净持仓市值（多头为正、空头为负） - 负债
+    总敞口 = Σ|持仓数量| × 最新价
+    触发线：权益 < 总敞口 × MAINTENANCE_MARGIN_RATIO（默认 0.5%）。
+    多空都适用：空头持仓不产生 debt，所以按持仓账户查而不是按负债查。
     """
-    rows = db.query_all("SELECT user_id FROM accounts WHERE debt > 1e-9")
+    rows = db.query_all("SELECT DISTINCT user_id FROM positions WHERE qty != 0")
     results: list[dict] = []
     for row in rows:
         uid = row["user_id"]
@@ -702,34 +922,36 @@ def check_liquidations(market: MarketEngine) -> list[dict]:
             with LOCK, db.tx() as conn:
                 fresh = conn.execute("SELECT * FROM accounts WHERE user_id = ?",
                                      (uid,)).fetchone()
-                if not fresh or float(fresh["debt"] or 0.0) <= 1e-9:
+                if not fresh:
                     continue
                 pos_rows = conn.execute(
                     "SELECT p.*, s.last_price FROM positions p"
                     " LEFT JOIN symbols s ON s.symbol = p.symbol"
-                    " WHERE p.user_id = ? AND p.qty > 0", (uid,)).fetchall()
+                    " WHERE p.user_id = ? AND p.qty != 0", (uid,)).fetchall()
                 if not pos_rows:
                     continue
-                mv = 0.0
+                gross = 0.0
+                net = 0.0
                 for p in pos_rows:
                     price = float(p["last_price"] or 0.0) \
                         or float(market.last_price(p["symbol"]) or 0.0) \
                         or float(p["avg_cost"] or 0.0)
-                    mv += price * float(p["qty"])
+                    gross += price * abs(float(p["qty"]))
+                    net += price * float(p["qty"])
                 debt = float(fresh["debt"] or 0.0)
                 equity = (float(fresh["cash"] or 0.0)
-                          + float(fresh["frozen_cash"] or 0.0) + mv - debt)
-                if mv <= 0 or equity >= mv * config.MAINTENANCE_MARGIN_RATIO - 1e-9:
+                          + float(fresh["frozen_cash"] or 0.0) + net - debt)
+                if gross <= 0 or equity >= gross * config.MAINTENANCE_MARGIN_RATIO - 1e-9:
                     continue
-                results.append(_liquidate(conn, fresh, pos_rows, market, mv, equity))
+                results.append(_liquidate(conn, fresh, pos_rows, market, gross, equity))
         except Exception as exc:      # 单个账户强平失败不能拖垮行情线程
             print(f"[SimMarket] 强平检查异常 user={uid}: {exc}")
     return results
 
 
 def _liquidate(conn, account, pos_rows, market: MarketEngine,
-               mv: float, equity: float) -> dict:
-    """强制平仓（在调用方的事务里执行）：撤单 → 市价卖出全部持仓 → 还款。"""
+               gross: float, equity: float) -> dict:
+    """强制平仓（在调用方的事务里执行）：撤单 → 平掉全部持仓（多卖空买）→ 还款。"""
     uid = account["user_id"]
     ts = db.now_str()
     debt_before = float(account["debt"] or 0.0)
@@ -744,70 +966,82 @@ def _liquidate(conn, account, pos_rows, market: MarketEngine,
         (uid,))
     conn.execute("UPDATE positions SET frozen_qty = 0 WHERE user_id = ?", (uid,))
 
-    # 2) 逐仓按最新价市价卖出（taker 费率），写委托 / 成交 / 已实现盈亏
-    proceeds_total = 0.0
+    # 2) 逐个平仓：多头市价卖出，空头市价买回（taker 费率），写委托 / 成交 / 盈亏
+    net_cash = 0.0        # 平仓净现金流入（卖出回款为正，买入平空为负）
     fee_total = 0.0
     closed = 0
     for p in pos_rows:
         qty = float(p["qty"])
-        if qty <= 0:
+        if abs(qty) <= 1e-12:
             continue
         price = float(p["last_price"] or 0.0) \
             or float(market.last_price(p["symbol"]) or 0.0) \
             or float(p["avg_cost"] or 0.0)
         if price <= 0:
             continue
-        amount = price * qty
-        fee = round(amount * config.TAKER_FEE, 8)
-        proceeds = amount - fee
+        if qty > 0:
+            amount = price * qty
+            fee = round(amount * config.TAKER_FEE, 8)
+            cash_delta = amount - fee
+            side, direction, close_qty = "sell", "long", qty
+            realized = (price - float(p["avg_cost"])) * qty - fee
+        else:
+            close_qty = abs(qty)
+            amount = price * close_qty
+            fee = round(amount * config.TAKER_FEE, 8)
+            cash_delta = -(amount + fee)
+            side, direction = "buy", "short"
+            realized = (float(p["avg_cost"]) - price) * close_qty - fee
         cur = conn.execute(
-            "INSERT INTO orders(user_id, symbol, side, type, price, qty, filled_qty,"
-            " avg_fill_price, filled_amount, fee, status, reject_reason, created_at,"
-            " updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,'filled',?,?,?)",
-            (uid, p["symbol"], "sell", "market", round(price, 8), _round_qty(qty),
-             _round_qty(qty), round(price, 8), round(amount, 8), fee,
-             "保证金不足，强制平仓", ts, ts))
+            "INSERT INTO orders(user_id, symbol, side, direction, type, price, qty,"
+            " filled_qty, avg_fill_price, filled_amount, fee, status, reject_reason,"
+            " created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'filled',?,?,?)",
+            (uid, p["symbol"], side, direction, "market", round(price, 8),
+             _round_qty(close_qty), _round_qty(close_qty), round(price, 8),
+             round(amount, 8), fee, "保证金不足，强制平仓", ts, ts))
         order_id = cur.lastrowid
         conn.execute(
             "INSERT INTO trades(order_id, user_id, symbol, side, price, qty, amount,"
             " fee, liquidity, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (order_id, uid, p["symbol"], "sell", round(price, 8), _round_qty(qty),
+            (order_id, uid, p["symbol"], side, round(price, 8), _round_qty(close_qty),
              round(amount, 8), fee, "taker", ts))
-        realized = (price - float(p["avg_cost"])) * qty - fee
         conn.execute(
             "UPDATE positions SET qty=0, frozen_qty=0, realized_pnl=realized_pnl+?,"
             " updated_at=? WHERE id=?", (round(realized, 8), ts, p["id"]))
         conn.execute(
             "UPDATE accounts SET realized_pnl = realized_pnl + ? WHERE user_id = ?",
             (round(realized, 8), uid))
-        proceeds_total += proceeds
+        net_cash += cash_delta
         fee_total += fee
         closed += 1
 
-    # 3) 回款入账并还款；资不抵债的剩余负债保留在账上（真实交易所的穿仓处理）
+    # 3) 入账 + 还债；资不抵债的差额转成负债（穿仓）
     acc = conn.execute("SELECT * FROM accounts WHERE user_id = ?", (uid,)).fetchone()
-    cash = float(acc["cash"] or 0.0) + proceeds_total
+    cash = float(acc["cash"] or 0.0) + net_cash
     debt = debt_before
-    repay = min(cash, debt)
+    repay = min(max(0.0, cash), debt)
     cash -= repay
     debt = max(0.0, debt - repay)
+    if cash < 0:
+        debt += -cash
+        cash = 0.0
     conn.execute(
         "UPDATE accounts SET cash = ?, debt = ?, total_fee = total_fee + ?,"
         " last_interest_ts = ?, updated_at = ? WHERE user_id = ?",
         (round(cash, 8), round(debt, 8), round(fee_total, 8),
          0 if debt <= 1e-9 else acc["last_interest_ts"], ts, uid))
-    _flow(conn, uid, "liquidation", round(proceeds_total, 8), round(cash, 8), None,
+    _flow(conn, uid, "liquidation", round(net_cash, 8), round(cash, 8), None,
           f"强制平仓 {closed} 个持仓，还款 {repay:.2f} USDT")
     conn.execute(
         "INSERT INTO audit_logs(actor_id, actor_name, action, detail, created_at)"
         " VALUES(NULL, ?, ?, ?, ?)",
         ("system", "强制平仓",
-         f"user={uid} 权益={equity:.2f} 市值={mv:.2f} 负债={debt_before:.2f} "
-         f"平仓回款={proceeds_total:.2f} 剩余负债={debt:.2f}", ts))
+         f"user={uid} 权益={equity:.2f} 敞口={gross:.2f} 负债={debt_before:.2f} "
+         f"平仓净现金={net_cash:.2f} 剩余负债={debt:.2f}", ts))
     return {
         "user_id": uid,
         "closed": closed,
-        "proceeds": round(proceeds_total, 2),
+        "proceeds": round(net_cash, 2),
         "repaid": round(repay, 2),
         "debt_left": round(debt, 2),
     }
@@ -898,7 +1132,7 @@ def settle(force: bool = False) -> dict:
                     row = conn.execute(
                         "SELECT COALESCE(SUM(p.qty * s.last_price), 0) FROM positions p"
                         " JOIN symbols s ON s.symbol = p.symbol"
-                        " WHERE p.user_id = ? AND p.qty > 0", (uid,)).fetchone()
+                        " WHERE p.user_id = ? AND p.qty != 0", (uid,)).fetchone()
                     market_value = round(float(row[0] or 0), 2)
                     debt = round(float(acc["debt"] or 0.0), 2)
                     total = round(round(float(acc["cash"]), 2)

@@ -61,11 +61,17 @@ _COLUMN_MIGRATIONS: list[tuple[str, str, str]] = [
     ("accounts", "total_interest", "REAL NOT NULL DEFAULT 0"),
     ("accounts", "last_interest_ts", "INTEGER NOT NULL DEFAULT 0"),
     ("asset_snapshots", "debt", "REAL NOT NULL DEFAULT 0"),
+    ("orders", "direction", "TEXT NOT NULL DEFAULT 'long'"),
 ]
 
 
 def _ensure_columns(conn: sqlite3.Connection) -> None:
     for table, column, ddl in _COLUMN_MIGRATIONS:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone()
+        if not exists:
+            continue
         cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")

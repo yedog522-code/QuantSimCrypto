@@ -63,7 +63,9 @@
       <div class="acc-row"><span>总资产</span><b id="accTotal">—</b></div>
       <div class="acc-row"><span>可用 USDT</span><b id="accCash">—</b></div>
       <div class="acc-row"><span>冻结</span><b id="accFrozen">—</b></div>
-      <div class="acc-row"><span>持仓市值</span><b id="accMv">—</b></div>
+      <div class="acc-row"><span>持仓净额</span><b id="accMv">—</b></div>
+      <div class="acc-row sub"><span>多头市值</span><b id="accLong">—</b></div>
+      <div class="acc-row sub"><span>空头市值</span><b id="accShort">—</b></div>
       <div class="acc-row"><span>累计盈亏</span><b id="accPnl">—</b></div>
       <div class="acc-row sub"><span>手续费</span><b id="accFee">—</b></div>
       <div class="acc-row"><span>杠杆</span><b id="accLeverage">1x</b></div>
@@ -132,6 +134,10 @@
     </div>
 
     <form class="order-form" id="orderForm" autocomplete="off">
+      <div class="dir-switch" id="dirSwitch">
+        <button type="button" class="active-long" data-dir="long">做多</button>
+        <button type="button" data-dir="short">做空</button>
+      </div>
       <div class="side-switch" id="sideSwitch">
         <button type="button" class="active-buy" data-side="buy">买入</button>
         <button type="button" data-side="sell">卖出</button>
