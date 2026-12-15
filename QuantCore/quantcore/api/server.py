@@ -45,7 +45,6 @@ ROUTES: list[Route] = [
     _r("GET", r"/api/state", "state"),
     _r("GET", r"/api/klines", "klines"),
     _r("GET", r"/api/depth", "depth"),
-    _r("GET", r"/api/market/sentiment", "market_sentiment"),
 
     _r("POST", r"/api/session/start", "start"),
     _r("POST", r"/api/session/stop", "stop"),
@@ -195,9 +194,6 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _h_depth(self, body, query):
         symbol = (query.get("symbol") or [""])[0]
         return self.app.depth(symbol)
-
-    def _h_market_sentiment(self, body, query):
-        return self.app.sentiment()
 
     def _h_start(self, body, query):
         return self.app.start_session(body)

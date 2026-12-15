@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import threading
-import time
 
 from .. import config as cfg_mod
 from ..brokers import BrokerError, build_broker
@@ -223,112 +222,6 @@ class App:
             self.engine.invalidate_cache()
         self.logs.info(f"时间控制：{action} → {result.get('status', {}).get('speed_label', '')}")
         return {"ok": True, "result": result, "clock": self.market_clock()}
-
-    # ================================================================ 市场情绪
-    def sentiment(self) -> dict:
-        """市场情绪：涨跌家数、多空持仓比、恐慌贪婪指数。
-
-        接币交所时直接读交易所 /api/market/sentiment（全站行情 + 全站真实持仓）；
-        本地模拟行情时用行情源的真实涨跌数据 + 本地纸面账户持仓实时计算。
-        """
-        provider = getattr(self.source, "sentiment", None)
-        note = ""
-        if callable(provider):
-            try:
-                info = dict(provider())
-                info.setdefault("ok", True)
-                info["source"] = "exchange"
-                return info
-            except Exception as exc:
-                message = getattr(exc, "message", str(exc))
-                note = f"交易所情绪接口失败，已退回本地计算：{message}"
-        return self._local_sentiment(note)
-
-    def _local_sentiment(self, note: str = "") -> dict:
-        """本地行情源的情绪回退：涨跌家数与恐慌贪婪由实时涨跌计算，多空比来自本地纸面持仓。"""
-        try:
-            items = self.source.list_symbols() if self.source else []
-        except Exception:
-            items = []
-        up = down = flat = 0
-        changes: list[float] = []
-        for it in items:
-            change = safe_float(it.get("change_pct"))
-            changes.append(change)
-            if change > 0:
-                up += 1
-            elif change < 0:
-                down += 1
-            else:
-                flat += 1
-        total = len(items)
-        active = up + down
-        up_ratio = (up / active * 100.0) if active else 50.0
-        avg_change = (sum(changes) / total) if total else 0.0
-        avg_abs = (sum(abs(c) for c in changes) / total) if total else 0.0
-        momentum_score = max(0.0, min(100.0, 50.0 + avg_change * 5.0))
-        breadth_score = max(0.0, min(100.0, up_ratio))
-        volatility_score = max(0.0, min(100.0,
-                                       100.0 - max(0.0, avg_abs - 0.5) / 3.5 * 100.0))
-        index = int(round(0.40 * momentum_score + 0.40 * breadth_score
-                          + 0.20 * volatility_score))
-        index = max(0, min(100, index))
-        label = ("极度恐慌" if index <= 24 else "恐慌" if index <= 44 else
-                 "中性" if index <= 55 else "贪婪" if index <= 75 else "极度贪婪")
-
-        long_value = short_value = 0.0
-        long_positions = short_positions = 0
-        if self.engine is not None and getattr(self.engine, "portfolio", None):
-            for pos in self.engine.portfolio.positions.values():
-                if abs(pos.qty) <= 1e-12:
-                    continue
-                value = abs(pos.market_value)
-                if pos.qty > 0:
-                    long_value += value
-                    long_positions += 1
-                else:
-                    short_value += value
-                    short_positions += 1
-        gross = long_value + short_value
-        ratio = round(long_value / short_value, 3) if short_value > 1e-9 else None
-        ts = int(self.engine.clock.now()) if self.engine is not None else now_ts()
-        updated = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(ts))
-        return {
-            "ok": True,
-            "source": "local",
-            "note": note or "本地模拟行情实时计算（多空持仓比仅统计本账户）",
-            "ts": ts,
-            "updated_at": updated,
-            "symbol_count": total,
-            "advance_decline": {
-                "up": up, "down": down, "flat": flat, "total": total,
-                "up_ratio": round(up_ratio, 1),
-                "advance_decline_ratio": round(up / down, 2) if down else None,
-                "avg_change_pct": round(avg_change, 2),
-            },
-            "long_short": {
-                "ratio": ratio,
-                "long_value": round(long_value, 2),
-                "short_value": round(short_value, 2),
-                "long_pct": round(long_value / gross * 100, 1) if gross > 1e-9 else None,
-                "short_pct": round(short_value / gross * 100, 1) if gross > 1e-9 else None,
-                "long_positions": long_positions,
-                "short_positions": short_positions,
-                "long_accounts": 1 if long_positions else 0,
-                "short_accounts": 1 if short_positions else 0,
-            },
-            "fear_greed": {
-                "index": index,
-                "label": label,
-                "components": {
-                    "momentum": round(momentum_score, 1),
-                    "breadth": round(breadth_score, 1),
-                    "volatility": round(volatility_score, 1),
-                    "rsi": None,
-                },
-                "volatility_ratio": None,
-            },
-        }
 
     # ================================================================ 会话控制
     @staticmethod

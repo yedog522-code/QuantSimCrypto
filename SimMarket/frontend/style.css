@@ -141,40 +141,6 @@ body {
 
 .account-mini { border-top: 1px solid var(--border); flex: none; padding-bottom: var(--s2); }
 
-/* 市场情绪：交易端左侧的紧凑卡片 */
-.sentiment-mini {
-  flex: none; border-top: 1px solid var(--border);
-  padding: var(--s2) var(--s3) var(--s3);
-}
-.sentiment-mini .panel-head { padding: 0 0 var(--s2); }
-.sent-row {
-  display: flex; align-items: baseline; justify-content: space-between;
-  padding: 3px 0; font-size: 11px; color: var(--text-faint);
-}
-.sent-row b { font-size: 11.5px; color: var(--text); font-variant-numeric: tabular-nums; }
-.sent-row b .up { color: var(--up); }
-.sent-row b .down { color: var(--down); }
-.sent-row b .flat { color: var(--text-dim); }
-.sent-sub { font-size: 10px; color: var(--text-faint); margin: -1px 0 3px; }
-.sent-track {
-  height: 5px; border-radius: 3px; background: var(--surface-3);
-  overflow: hidden; margin-bottom: 5px;
-}
-.sent-track i {
-  display: block; height: 100%; width: 0; border-radius: 3px;
-  background: var(--accent); transition: width var(--dur-fast) var(--ease);
-}
-.sent-track i.up { background: var(--up); }
-.sent-track i.down { background: var(--down); }
-.sent-track i.greed { background: var(--up); }
-.sent-track i.fear { background: var(--down); }
-.sent-track i.neutral { background: var(--warn); }
-.sent-track.dual { display: flex; gap: 1px; background: transparent; }
-.sent-track.dual i.long { background: var(--up); }
-.sent-track.dual i.short { background: var(--warn); }
-.sent-row b.sent-fg.greed { color: var(--up); }
-.sent-row b.sent-fg.fear { color: var(--down); }
-.sent-row b.sent-fg.neutral { color: var(--warn); }
 .acc-row {
   display: flex; justify-content: space-between; align-items: baseline;
   padding: 3px var(--s4);

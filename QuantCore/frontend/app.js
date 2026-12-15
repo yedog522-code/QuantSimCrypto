@@ -27,8 +27,6 @@
     klineSymbol: '',
     orderSide: 'buy',
     orderDirection: 'long',  // long 做多 | short 做空
-    sentiment: null,         // 市场情绪快照（涨跌家数 / 多空持仓比 / 恐慌贪婪指数）
-    sentTimer: null,
     clockSig: '',
     catalog: { indicators: [], operators: [], max_rules: 8 },
     rules: { entry: [], exit: [] },
@@ -191,9 +189,6 @@
       applyState(st);
       drawChart();
       loadClock();
-      loadSentiment();
-      if (S.sentTimer) clearInterval(S.sentTimer);
-      S.sentTimer = setInterval(loadSentiment, 4000);
 
       if (S.universe.length) {
         renderBookSelect();
@@ -1319,7 +1314,6 @@
     document.querySelectorAll('.tab-pane').forEach((el) => {
       el.classList.toggle('active', el.id === 'pane-' + name);
     });
-    if (name === 'sentiment') loadSentiment();
   }
 
   async function handleStart() {
@@ -1549,91 +1543,6 @@
     } catch (err) {
       renderClock(null);
     }
-  }
-
-  // ============================================================ 市场情绪
-  async function loadSentiment() {
-    try {
-      const res = await api('/api/market/sentiment');
-      S.sentiment = (res && res.ok !== false) ? res : null;
-    } catch (err) {
-      // 情绪面板失败不影响主流程，保留上一份快照
-    }
-    renderSentimentPanel();
-  }
-
-  function renderSentimentPanel() {
-    const box = $('pane-sentiment');
-    if (!box) return;
-    const s = S.sentiment;
-    if (!s) {
-      box.innerHTML = '<div class="empty-hint">正在读取市场情绪…</div>';
-      return;
-    }
-    const ad = s.advance_decline || {};
-    const ls = s.long_short || {};
-    const fg = s.fear_greed || {};
-    const comps = fg.components || {};
-    const idx = Number(fg.index != null ? fg.index : 0);
-    const zone = idx >= 56 ? 'greed' : (idx <= 44 ? 'fear' : 'neutral');
-    const upRatio = Math.max(0, Math.min(100, Number(ad.up_ratio || 0)));
-    const longPct = Math.max(0, Math.min(100, Number(ls.long_pct || 0)));
-    const shortPct = Math.max(0, Math.min(100, Number(ls.short_pct || 0)));
-    const ratioText = ls.ratio != null
-      ? Number(ls.ratio).toFixed(2) + ' : 1'
-      : (Number(ls.long_value || 0) > 0 ? '仅多头'
-        : (Number(ls.short_value || 0) > 0 ? '仅空头' : '—'));
-    const accountsText = s.source === 'exchange' && ls.long_accounts != null
-      ? `多头 ${ls.long_accounts} 人 / 空头 ${ls.short_accounts || 0} 人` : '';
-    const sourceNote = s.source === 'exchange'
-      ? '数据来自币交所全站实时行情与真实持仓'
-      : (s.note || '本地模拟行情实时计算（多空持仓比仅统计本账户）');
-    const compParts = [
-      '动量 ' + num(comps.momentum, 1),
-      '广度 ' + num(comps.breadth, 1),
-      '波动率 ' + num(comps.volatility, 1),
-    ];
-    if (comps.rsi != null) compParts.push('RSI ' + num(comps.rsi, 1));
-
-    box.innerHTML = `
-      <div class="sent-grid">
-        <div class="sent-card">
-          <div class="sent-card-head"><span>涨跌家数</span><em>${ad.total || 0} 个交易对</em></div>
-          <div class="sent-big">
-            <b class="up">${ad.up || 0}</b><span>涨</span>
-            <b class="down">${ad.down || 0}</b><span>跌</span>
-            <b class="flat">${ad.flat || 0}</b><span>平</span>
-          </div>
-          <div class="sent-meter"><i class="up" style="width:${upRatio}%"></i></div>
-          <div class="sent-detail">
-            上涨占比 ${num(ad.up_ratio, 1)}% · 平均涨跌 ${pct(ad.avg_change_pct)}
-            ${ad.advance_decline_ratio != null ? ' · 涨跌比 ' + num(ad.advance_decline_ratio, 2) : ''}
-          </div>
-        </div>
-        <div class="sent-card">
-          <div class="sent-card-head"><span>多空持仓比</span><em>${esc(accountsText)}</em></div>
-          <div class="sent-big"><b>${esc(ratioText)}</b><span>多 / 空</span></div>
-          <div class="sent-meter">
-            <i class="long" style="width:${longPct}%"></i><i class="short" style="width:${shortPct}%"></i>
-          </div>
-          <div class="sent-detail">
-            多头 ${ls.long_pct != null ? num(ls.long_pct, 1) + '%' : '—'}
-            （${money(ls.long_value || 0)} USDT） · 空头
-            ${ls.short_pct != null ? num(ls.short_pct, 1) + '%' : '—'}
-            （${money(ls.short_value || 0)} USDT）
-          </div>
-        </div>
-        <div class="sent-card">
-          <div class="sent-card-head"><span>恐慌贪婪指数</span><em>0 恐慌 ~ 100 贪婪</em></div>
-          <div class="sent-big">
-            <b class="sent-fg ${zone}">${idx}</b>
-            <span class="sent-label ${zone}">${esc(fg.label || '—')}</span>
-          </div>
-          <div class="sent-meter"><i class="${zone}" style="width:${Math.max(0, Math.min(100, idx))}%"></i></div>
-          <div class="sent-detail">${compParts.join(' · ')}</div>
-        </div>
-      </div>
-      <div class="sent-foot">${esc(sourceNote)} · 更新 ${esc(String(s.updated_at || '').slice(11))}</div>`;
   }
 
   // ============================================================ 自定义策略

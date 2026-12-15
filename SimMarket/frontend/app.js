@@ -193,13 +193,12 @@
 
   async function refreshAll(full) {
     try {
-      const [quotes, account, orders, trades, clock, sentiment] = await Promise.all([
+      const [quotes, account, orders, trades, clock] = await Promise.all([
         api('/api/market/quotes'),
         api('/api/account'),
         api('/api/orders?limit=40'),
         api('/api/trades?limit=40'),
         api('/api/market/clock'),
-        api('/api/market/sentiment'),
       ]);
       S.quotes = {};
       (quotes.items || []).forEach((q) => { S.quotes[q.symbol] = q; });
@@ -207,7 +206,6 @@
       S.orders = orders.items || [];
       S.trades = trades.items || [];
       S.clock = clock;
-      S.sentiment = sentiment.sentiment || null;
 
       const [depth, klines] = await Promise.all([
         api('/api/market/depth?symbol=' + encodeURIComponent(S.symbol)),
@@ -221,7 +219,6 @@
       renderBook();
       renderChart();
       renderAccount();
-      renderSentiment();
       renderPositions();
       renderOrders();
       renderTrades();
@@ -522,51 +519,6 @@
     } finally {
       $('btnLeverage').disabled = false;
     }
-  }
-
-  // ============================================================ 渲染：市场情绪
-  function renderSentiment() {
-    const s = S.sentiment;
-    if (!s) return;
-    const ad = s.advance_decline || {};
-    const ls = s.long_short || {};
-    const fg = s.fear_greed || {};
-    const up = Number(ad.up || 0);
-    const down = Number(ad.down || 0);
-    const flat = Number(ad.flat || 0);
-    $('sentBreadth').innerHTML =
-      `<span class="up">${up}↑</span> <span class="down">${down}↓</span>` +
-      (flat ? ` <span class="flat">${flat}→</span>` : '');
-    const breadthBar = $('sentBreadthBar');
-    breadthBar.style.width = Math.max(0, Math.min(100, Number(ad.up_ratio || 0))) + '%';
-    breadthBar.className = up >= down ? 'up' : 'down';
-
-    if (ls.ratio != null) {
-      $('sentRatio').textContent = Number(ls.ratio).toFixed(2) + ' : 1';
-      $('sentRatioSub').textContent =
-        `多头 ${Number(ls.long_pct || 0).toFixed(1)}% · 空头 ${Number(ls.short_pct || 0).toFixed(1)}%`;
-    } else if (Number(ls.long_value || 0) > 0) {
-      $('sentRatio').textContent = '仅多头';
-      $('sentRatioSub').textContent = `多头 ${Number(ls.long_pct || 0).toFixed(1)}% · 空头 0%`;
-    } else if (Number(ls.short_value || 0) > 0) {
-      $('sentRatio').textContent = '仅空头';
-      $('sentRatioSub').textContent = `多头 0% · 空头 ${Number(ls.short_pct || 0).toFixed(1)}%`;
-    } else {
-      $('sentRatio').textContent = '—';
-      $('sentRatioSub').textContent = '全站暂无持仓';
-    }
-    $('sentLongBar').style.width = Number(ls.long_pct || 0) + '%';
-    $('sentShortBar').style.width = Number(ls.short_pct || 0) + '%';
-
-    const idx = Number(fg.index != null ? fg.index : 0);
-    const zone = idx >= 56 ? 'greed' : (idx <= 44 ? 'fear' : 'neutral');
-    const fgEl = $('sentFg');
-    fgEl.textContent = `${idx} · ${fg.label || '—'}`;
-    fgEl.className = 'sent-fg ' + zone;
-    const fgBar = $('sentFgBar');
-    fgBar.style.width = Math.max(0, Math.min(100, idx)) + '%';
-    fgBar.className = zone;
-    $('sentHint').textContent = '更新 ' + String(s.updated_at || '').slice(11);
   }
 
   function renderPositions() {

@@ -229,17 +229,86 @@
     }
     // 用户与资金独立渲染：调试台接口抽风也不该拖住资金表
     renderUsers();
+    renderSentiment();
+  }
+
+  // ------------------------------------------------------------ 市场情绪面板
+  function renderSentiment() {
+    const box = $('sentPanel');
+    if (!box) return;
+    const s = S.sentiment;
+    if (!s) {
+      box.innerHTML = '<div class="empty">正在读取市场情绪…</div>';
+      return;
+    }
+    const ad = s.advance_decline || {};
+    const ls = s.long_short || {};
+    const fg = s.fear_greed || {};
+    const comps = fg.components || {};
+    const idx = Number(fg.index != null ? fg.index : 0);
+    const zone = idx >= 56 ? 'greed' : (idx <= 44 ? 'fear' : 'neutral');
+    const upRatio = Math.max(0, Math.min(100, Number(ad.up_ratio || 0)));
+    const longPct = Math.max(0, Math.min(100, Number(ls.long_pct || 0)));
+    const shortPct = Math.max(0, Math.min(100, Number(ls.short_pct || 0)));
+    const ratioText = ls.ratio != null
+      ? Number(ls.ratio).toFixed(2) + ' : 1'
+      : (Number(ls.long_value || 0) > 0 ? '仅多头'
+        : (Number(ls.short_value || 0) > 0 ? '仅空头' : '—'));
+    const avgChange = Number(ad.avg_change_pct || 0);
+    const compParts = [
+      '动量 ' + Number(comps.momentum || 0).toFixed(1),
+      '广度 ' + Number(comps.breadth || 0).toFixed(1),
+      '波动率 ' + Number(comps.volatility || 0).toFixed(1),
+    ];
+    if (comps.rsi != null) compParts.push('RSI ' + Number(comps.rsi).toFixed(1));
+
+    box.innerHTML = `
+      <div class="sent-cards">
+        <div class="sent-card">
+          <div class="sent-card-head"><span>涨跌家数</span><em>${Number(ad.total || 0)} 个交易对</em></div>
+          <div class="sent-big">
+            <b class="up">${Number(ad.up || 0)}</b><span>涨</span>
+            <b class="down">${Number(ad.down || 0)}</b><span>跌</span>
+            <b class="flat">${Number(ad.flat || 0)}</b><span>平</span>
+          </div>
+          <div class="sent-meter"><i class="up" style="width:${upRatio}%"></i></div>
+          <div class="sent-detail">
+            上涨占比 ${Number(ad.up_ratio || 0).toFixed(1)}% · 平均涨跌
+            ${avgChange >= 0 ? '+' : ''}${avgChange.toFixed(2)}%
+            ${ad.advance_decline_ratio != null ? ' · 涨跌比 ' + Number(ad.advance_decline_ratio).toFixed(2) : ''}
+          </div>
+        </div>
+        <div class="sent-card">
+          <div class="sent-card-head">
+            <span>多空持仓比</span>
+            <em>多头 ${Number(ls.long_accounts || 0)} 人 / 空头 ${Number(ls.short_accounts || 0)} 人</em>
+          </div>
+          <div class="sent-big"><b>${esc(ratioText)}</b><span>多 / 空</span></div>
+          <div class="sent-meter dual">
+            <i class="long" style="width:${longPct}%"></i><i class="short" style="width:${shortPct}%"></i>
+          </div>
+          <div class="sent-detail">
+            多头 ${ls.long_pct != null ? Number(ls.long_pct).toFixed(1) + '%' : '—'}
+            （${money(ls.long_value || 0)} USDT） · 空头
+            ${ls.short_pct != null ? Number(ls.short_pct).toFixed(1) + '%' : '—'}
+            （${money(ls.short_value || 0)} USDT）
+          </div>
+        </div>
+        <div class="sent-card">
+          <div class="sent-card-head"><span>恐慌贪婪指数</span><em>0 恐慌 ~ 100 贪婪</em></div>
+          <div class="sent-big">
+            <b class="sent-fg ${zone}">${idx}</b>
+            <span class="sent-label ${zone}">${esc(fg.label || '—')}</span>
+          </div>
+          <div class="sent-meter"><i class="${zone}" style="width:${Math.max(0, Math.min(100, idx))}%"></i></div>
+          <div class="sent-detail">${compParts.join(' · ')}</div>
+        </div>
+      </div>
+      <div class="sent-foot">数据来源：SimMarket 全站实时行情与真实持仓 · 更新 ${esc(String(s.updated_at || '').slice(11))}</div>`;
   }
 
   function renderOverview() {
     const st = S.stats || {};
-    const s = S.sentiment || {};
-    const ad = s.advance_decline || {};
-    const ls = s.long_short || {};
-    const fg = s.fear_greed || {};
-    const ratioText = ls.ratio != null
-      ? Number(ls.ratio).toFixed(2) + ' : 1'
-      : (Number(ls.long_value || 0) > 0 ? '仅多头' : (Number(ls.short_value || 0) > 0 ? '仅空头' : '—'));
     $('ovStats').innerHTML = [
       ['用户', st.users || 0, '个账户'],
       ['委托', st.orders || 0, '挂单中 ' + (st.open_orders || 0)],
@@ -247,14 +316,9 @@
       ['成交额', money(st.turnover || 0), 'USDT'],
       ['手续费', money(st.fee || 0), 'USDT'],
       ['资产快照', (S.data.counters || {}).snapshots || 0, '条'],
-      ['涨跌家数', `${ad.up || 0}↑ / ${ad.down || 0}↓`, '平盘 ' + (ad.flat || 0)],
-      ['多空持仓比', ratioText,
-        ls.long_pct != null ? `多 ${ls.long_pct}% · 空 ${ls.short_pct}%` : '暂无持仓'],
-      ['恐慌贪婪指数', fg.index != null ? `${fg.index} · ${fg.label}` : '—',
-        '0 恐慌 ~ 100 贪婪'],
-    ].map(([k, v, s2]) => `
+    ].map(([k, v, s]) => `
       <div class="dbg-stat">
-        <span>${esc(k)}</span><b>${esc(v)}</b><i>${esc(s2)}</i>
+        <span>${esc(k)}</span><b>${esc(v)}</b><i>${esc(s)}</i>
       </div>`).join('');
   }
 
