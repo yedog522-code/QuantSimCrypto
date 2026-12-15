@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QuantCrypto · 虚拟货币量化验证平台</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ============================ 左侧控制栏 ============================ -->
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">Q</div>
+      <div class="brand-text">
+        <h1>QuantCrypto</h1>
+        <p>虚拟货币量化验证平台</p>
+      </div>
+    </div>
+
+    <!-- 运行模式 -->
+    <section class="field-group">
+      <label class="field-label">运行模式</label>
+      <div class="mode-list" id="modeList">
+        <button class="mode-item active" data-mode="auto">
+          <span class="mode-icon">◈</span>
+          <span class="mode-body">
+            <strong>全自动</strong>
+            <em>系统自主选币并下单</em>
+          </span>
+        </button>
+        <button class="mode-item" data-mode="semi">
+          <span class="mode-icon">◇</span>
+          <span class="mode-body">
+            <strong>半自动</strong>
+            <em>你选币，下单前需确认</em>
+          </span>
+        </button>
+        <button class="mode-item" data-mode="backtest">
+          <span class="mode-icon">▤</span>
+          <span class="mode-body">
+            <strong>历史回测</strong>
+            <em>用历史 K 线检验策略</em>
+          </span>
+        </button>
+      </div>
+    </section>
+
+    <!-- 策略 -->
+    <section class="field-group">
+      <label class="field-label">
+        交易策略
+        <span>
+          <span class="field-hint" id="strategyHint">内置</span>
+          <span class="field-hint link" id="btnStrategyDesc" title="展开/收起策略说明">说明</span>
+        </span>
+      </label>
+      <div class="strategy-list" id="strategyList"></div>
+      <div class="strategy-tools">
+        <button class="mini-btn" id="btnNewStrategy">＋ 编写策略</button>
+        <button class="mini-btn" id="btnEditStrategy">编辑</button>
+      </div>
+      <div class="strategy-desc" id="strategyDesc"></div>
+    </section>
+
+    <!-- 参数 -->
+    <section class="field-group">
+      <label class="field-label">策略参数</label>
+      <div class="param-list" id="paramList"></div>
+    </section>
+
+    <!-- 时间加速（行情源支持时显示） -->
+    <section class="field-group hidden" id="clockGroup">
+      <label class="field-label">
+        市场时间
+        <span class="field-hint" id="clockSpeed">实时</span>
+      </label>
+      <div class="clock-meta" id="clockMeta">—</div>
+      <div class="clock-presets" id="clockPresets"></div>
+      <div class="clock-row">
+        <input type="number" id="clockCustom" value="60" min="0" max="1440" step="10"
+               title="每个行情 tick 推进的虚拟分钟数，0 = 实时">
+        <button class="mini-btn" id="btnClockApply">应用</button>
+      </div>
+      <div class="clock-row">
+        <button class="mini-btn" id="btnClockStep">步进 +60 分钟</button>
+        <button class="mini-btn" id="btnClockReset">回到实时</button>
+      </div>
+      <div class="param-help" id="clockHint">
+        行情每跳一次，市场时间就往前走这么多分钟。0 = 实时。
+      </div>
+    </section>
+
+    <!-- 币种池 -->
+    <section class="field-group" id="universeGroup">
+      <label class="field-label">
+        币种池
+        <span class="field-hint" id="universeHint">已选 0 个</span>
+      </label>
+      <div class="universe-tools">
+        <input type="text" id="universeSearch" placeholder="搜索币种或名称" autocomplete="off">
+        <button class="mini-btn" id="btnSelectAll">全选</button>
+        <button class="mini-btn" id="btnClearAll">清空</button>
+      </div>
+      <div class="universe-list" id="universeList"></div>
+    </section>
+
+    <!-- 资金 -->
+    <section class="field-group">
+      <label class="field-label">初始资金（USDT）</label>
+      <input type="number" class="capital-input" id="capitalInput" value="100000" min="100" step="1000">
+    </section>
+
+    <!-- 杠杆（保证金） -->
+    <section class="field-group">
+      <label class="field-label">
+        杠杆倍数
+        <span class="field-hint" id="leverageHint">1x · 不加杠杆</span>
+      </label>
+      <div class="leverage-pick" id="leveragePick">
+        <button type="button" class="lev-btn active" data-lev="1">1x</button>
+        <button type="button" class="lev-btn" data-lev="2">2x</button>
+        <button type="button" class="lev-btn" data-lev="3">3x</button>
+        <button type="button" class="lev-btn" data-lev="5">5x</button>
+        <button type="button" class="lev-btn" data-lev="10">10x</button>
+        <button type="button" class="lev-btn" data-lev="20">20x</button>
+        <button type="button" class="lev-btn" data-lev="50">50x</button>
+        <button type="button" class="lev-btn" data-lev="100">100x</button>
+      </div>
+      <div class="param-help" id="leverageHelp">
+        杠杆放大可用购买力与名义仓位上限（风控比例不变）；借款按日计息，亏损同样放大。
+        接币交所时启动前会自动同步到交易所账户。
+      </div>
+    </section>
+
+    <div class="sidebar-footer">
+      <button class="btn-primary" id="btnStart">开始运行</button>
+    </div>
+  </aside>
+
+  <!-- ============================ 主区域 ============================ -->
+  <main class="main">
+
+    <header class="topbar">
+      <div class="status-left">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">未运行</span>
+        <span class="pill" id="pillMode">—</span>
+        <span class="pill" id="pillStrategy">—</span>
+        <span class="pill hidden" id="pillClock">—</span>
+      </div>
+      <div class="status-right">
+        <span class="meta" id="metaSource">行情源：—</span>
+        <span class="meta" id="metaBroker">通道：—</span>
+        <span class="meta" id="metaTick">—</span>
+        <div class="top-actions">
+          <button class="btn-sm ghost hidden" id="btnPause">暂停</button>
+          <button class="btn-sm danger hidden" id="btnStop">停止</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- KPI -->
+    <div class="kpi-row" id="kpiRow">
+      <div class="kpi">
+        <span class="kpi-label" id="kpiLabel1">总资产</span>
+        <strong class="kpi-value" id="kpiAsset">—</strong>
+        <span class="kpi-sub" id="kpiAssetSub">—</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label" id="kpiLabel2">今日盈亏</span>
+        <strong class="kpi-value" id="kpiDayPnl">—</strong>
+        <span class="kpi-sub" id="kpiDayPnlSub">—</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label" id="kpiLabel3">持仓市值</span>
+        <strong class="kpi-value" id="kpiMarketValue">—</strong>
+        <span class="kpi-sub" id="kpiPositions">—</span>
+      </div>
+      <div class="kpi">
+        <span class="kpi-label" id="kpiLabel4">可用现金</span>
+        <strong class="kpi-value" id="kpiCash">—</strong>
+        <span class="kpi-sub" id="kpiFee">—</span>
+      </div>
+    </div>
+
+    <!-- 图表 + 盘口 -->
+    <div class="chart-row">
+      <section class="card chart-card">
+        <div class="card-head">
+          <h2 id="chartTitle">资产净值曲线</h2>
+          <div class="legend" id="chartLegend"></div>
+          <div class="chart-tabs" id="chartTabs">
+            <button class="chart-tab active" data-chart="equity">净值</button>
+            <button class="chart-tab" data-chart="drawdown">回撤</button>
+            <button class="chart-tab" data-chart="kline">K 线</button>
+          </div>
+        </div>
+        <canvas id="mainChart" height="268"></canvas>
+        <div class="chart-empty" id="chartEmpty">开始运行后，这里会实时绘制资产净值变化</div>
+      </section>
+
+      <section class="card book-card">
+        <div class="card-head">
+          <h2>模拟盘口</h2>
+          <select class="book-select" id="bookSelect" title="选择要观察的交易对"></select>
+        </div>
+        <div class="book-body">
+          <div class="book-symbol">
+            <strong id="bookSymbol">—</strong>
+            <span id="bookSpread">—</span>
+          </div>
+          <div class="book-cols"><span>价格</span><span>数量</span></div>
+          <div class="book-list" id="bookAsks"></div>
+          <div class="book-mid">
+            <b id="bookLast">—</b>
+            <span id="bookChange">—</span>
+          </div>
+          <div class="book-list" id="bookBids"></div>
+
+          <form class="order-form" id="orderForm" autocomplete="off">
+            <div class="order-dir" id="orderDir">
+              <button type="button" class="active-long" data-dir="long">做多</button>
+              <button type="button" data-dir="short">做空</button>
+            </div>
+            <div class="order-side" id="orderSide">
+              <button type="button" class="active-buy" data-side="buy">买入</button>
+              <button type="button" data-side="sell">卖出</button>
+            </div>
+            <div class="order-grid">
+              <div>
+                <label>类型</label>
+                <select id="orderType">
+                  <option value="limit">限价</option>
+                  <option value="market">市价</option>
+                </select>
+              </div>
+              <div>
+                <label>价格（USDT）</label>
+                <input type="number" id="orderPrice" step="any" placeholder="限价">
+              </div>
+              <div>
+                <label>数量</label>
+                <input type="number" id="orderQty" step="any" placeholder="0.01">
+              </div>
+              <div>
+                <label>金额（约）</label>
+                <input type="text" id="orderAmount" readonly placeholder="—">
+              </div>
+            </div>
+            <button type="submit" class="order-submit" id="orderSubmit">下单验证撮合</button>
+            <div class="order-note" id="orderNote">
+              走真实撮合链路：限价单可能只成交一部分，剩余挂在簿子里等价格回来。
+            </div>
+          </form>
+        </div>
+      </section>
+    </div>
+
+    <!-- 待确认 -->
+    <section class="card confirm-card hidden" id="confirmCard">
+      <div class="card-head">
+        <h2>待确认委托 <span class="badge-count" id="pendingCount">0</span></h2>
+        <span class="card-hint">半自动模式：策略发现机会后需要你点头才会下单</span>
+      </div>
+      <div class="confirm-list" id="confirmList"></div>
+    </section>
+
+    <!-- 标签页 -->
+    <section class="card table-card">
+      <div class="tabs" id="tabs">
+        <button class="tab active" data-tab="scan">策略扫描</button>
+        <button class="tab" data-tab="positions">当前持仓</button>
+        <button class="tab" data-tab="orders">委托记录</button>
+        <button class="tab" data-tab="trades">成交明细</button>
+        <button class="tab" data-tab="metrics">绩效指标</button>
+        <button class="tab" data-tab="logs">运行日志</button>
+      </div>
+      <div class="tab-body">
+        <div class="tab-pane active" id="pane-scan"></div>
+        <div class="tab-pane" id="pane-positions"></div>
+        <div class="tab-pane" id="pane-orders"></div>
+        <div class="tab-pane" id="pane-trades"></div>
+        <div class="tab-pane" id="pane-metrics"></div>
+        <div class="tab-pane" id="pane-logs"></div>
+      </div>
+    </section>
+
+  </main>
+</div>
+
+<!-- ============================ 自定义策略弹窗 ============================ -->
+<div class="modal-mask hidden" id="strategyModal">
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="modalTitle">编写策略</h2>
+      <button class="modal-close" id="modalClose" title="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="field-row">
+        <div class="field">
+          <label>策略名称</label>
+          <input type="text" id="ruleName" maxlength="24" placeholder="例如：RSI 超卖抄底">
+        </div>
+        <div class="field">
+          <label>一句话说明</label>
+          <input type="text" id="ruleTagline" maxlength="40" placeholder="例如：RSI 跌破 30 后拐头买入">
+        </div>
+      </div>
+
+      <div class="rule-group">
+        <div class="rule-group-head">
+          <strong>买入条件</strong>
+          <span>
+            条件之间
+            <select id="entryLogic">
+              <option value="and">全部满足（并且）</option>
+              <option value="or">任一满足（或者）</option>
+            </select>
+          </span>
+        </div>
+        <div class="rule-list" id="entryRules"></div>
+        <button class="rule-add" data-add="entry">＋ 添加买入条件</button>
+      </div>
+
+      <div class="rule-group">
+        <div class="rule-group-head">
+          <strong>卖出条件</strong>
+          <span>
+            条件之间
+            <select id="exitLogic">
+              <option value="or">任一满足（或者）</option>
+              <option value="and">全部满足（并且）</option>
+            </select>
+          </span>
+        </div>
+        <div class="rule-list" id="exitRules"></div>
+        <button class="rule-add" data-add="exit">＋ 添加卖出条件</button>
+      </div>
+
+      <div class="rule-preview" id="rulePreview">条件写好后，这里会显示人话版本的策略说明。</div>
+      <div class="param-help">
+        提示：策略只负责「什么时候买卖」，买多少、要不要止损，全部由风控层决定。
+        保存后可以直接选它做回测或跑模拟盘。
+      </div>
+    </div>
+    <div class="modal-foot">
+      <div class="right">
+        <button class="mini-btn hidden" id="btnDeleteStrategy">删除</button>
+      </div>
+      <div class="right">
+        <button class="mini-btn" id="btnCancelStrategy">取消</button>
+        <button class="btn-primary" id="btnSaveStrategy" style="width:auto;padding:7px 20px">保存策略</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

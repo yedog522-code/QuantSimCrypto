@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SimMarket · 控制台</title>
+<link rel="icon" type="image/svg+xml" href="/admin-favicon.svg">
+<link rel="stylesheet" href="/tokens.css">
+<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/admin.css">
+</head>
+<body class="admin-page">
+
+<!-- ======================= 登录 ======================= -->
+<div class="auth-mask" id="authMask">
+  <form class="auth-card" id="authForm" autocomplete="off">
+    <div class="brand">
+      <div class="brand-mark">S</div>
+      <div class="brand-text">
+        <h1>SimMarket 控制台</h1>
+        <p>调试台 · 用户与资金 · 仅管理员</p>
+      </div>
+    </div>
+    <div class="field">
+      <label>管理员账号</label>
+      <input type="text" id="authUser" value="admin" maxlength="20">
+    </div>
+    <div class="field">
+      <label>密码</label>
+      <input type="password" id="authPass" maxlength="64">
+    </div>
+    <div class="login-error hidden" id="authError"></div>
+    <button class="btn-primary auth-submit" type="submit" id="authSubmit">登 录</button>
+    <div class="param-help">
+      密码在 <code>SimMarket/data/admin_password.txt</code>（首次启动时也会打印在控制台）。<br>
+      <a href="/">← 返回交易端</a>
+    </div>
+  </form>
+</div>
+
+<!-- ======================= 顶栏 ======================= -->
+<header class="topbar hidden" id="topbar">
+  <div class="brand">
+    <div class="brand-mark">S</div>
+    <div class="brand-text">
+      <h1>SimMarket 控制台</h1>
+      <p>调试台 · 用户与资金</p>
+    </div>
+  </div>
+  <div class="admin-headline" id="headline">—</div>
+  <div class="top-right">
+    <div class="clock-pill" id="clockPill">
+      <span class="clock-dot"></span>
+      <span id="clockText">实时</span>
+      <span class="clock-time" id="clockTime">—</span>
+    </div>
+    <div class="user-box">
+      <span id="userName">管理员</span>
+      <a class="mini-btn" href="/">← 交易端</a>
+      <button class="mini-btn" id="btnLogout">退出</button>
+    </div>
+  </div>
+</header>
+
+<!-- ======================= 主体 ======================= -->
+<main class="admin-main hidden" id="app">
+
+  <!-- 市场情绪 -->
+  <section class="admin-block" id="sentimentBlock">
+    <div class="block-head">
+      <h2>市场情绪</h2>
+      <span class="hint" id="sentHint">涨跌家数 · 多空持仓比 · 恐慌贪婪指数，全部实时计算，每 2 秒刷新</span>
+    </div>
+    <div class="sent-panel" id="sentPanel">
+      <div class="empty">正在读取市场情绪…</div>
+    </div>
+  </section>
+
+  <!-- 概览 -->
+  <section class="admin-block">
+    <div class="block-head">
+      <h2>概览</h2>
+      <span class="hint">全站合计，每 2 秒刷新</span>
+    </div>
+    <div class="dbg-stats" id="ovStats"></div>
+  </section>
+
+  <!-- 调试台 -->
+  <section class="admin-block">
+    <div class="block-head">
+      <h2>调试台</h2>
+      <span class="hint">把时间当旋钮拧：暂停、加速、步进、快进、结算</span>
+    </div>
+    <div class="dbg-wrap">
+      <div class="dbg-stats" id="dbgStats"></div>
+
+      <section class="dbg-card">
+        <h3>时间控制 <span class="dbg-tag" id="dbgPauseTag">运行中</span></h3>
+        <div class="dbg-body">
+          <div class="seg" id="dbgSpeedSeg"></div>
+          <div class="dbg-row">
+            <input type="number" id="dbgSpeedCustom" min="0" step="1" value="0"
+                   title="每个 tick 推进的虚拟分钟数">
+            <button class="mini-btn" data-act="apply-speed">应用档位</button>
+            <button class="mini-btn" data-act="reset-clock">回到实时</button>
+          </div>
+          <div class="dbg-note">
+            行情每 2 秒一个 tick：1 分钟/tick ≈ 30 倍速，60 ≈ 1800 倍速，
+            240 ≈ 7200 倍速。0 = 实时。
+          </div>
+          <div class="dbg-sep"></div>
+          <div class="dbg-row">
+            <button class="mini-btn" data-act="pause" data-value="1" id="dbgPauseBtn">暂停行情</button>
+            <button class="mini-btn" data-act="tick-once">单步 1 tick</button>
+          </div>
+          <div class="dbg-note">
+            暂停后虚拟时间冻结，委托/成交的时间戳也一起停住；
+            「单步」只走一格行情，不推进时间。
+          </div>
+          <div class="dbg-sep"></div>
+          <div class="dbg-label">手动步进（拨表并模拟这段时间的行情波动）</div>
+          <div class="dbg-row">
+            <button class="mini-btn" data-act="step" data-value="1">+1 分钟</button>
+            <button class="mini-btn" data-act="step" data-value="5">+5 分钟</button>
+            <button class="mini-btn" data-act="step" data-value="60">+1 小时</button>
+            <button class="mini-btn" data-act="step" data-value="1440">+1 天</button>
+          </div>
+          <div class="dbg-row">
+            <input type="number" id="dbgStepCustom" min="1" step="1" value="30">
+            <button class="mini-btn" data-act="step-custom">步进 N 分钟</button>
+          </div>
+          <div class="dbg-sep"></div>
+          <div class="dbg-label">跳转到指定时刻（UTC，只能向未来）</div>
+          <div class="dbg-row">
+            <input type="text" id="dbgGoto" placeholder="2026-12-20 09:30">
+            <button class="mini-btn" data-act="goto">跳转</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="dbg-card">
+        <h3>行情快进</h3>
+        <div class="dbg-body">
+          <div class="dbg-note">
+            同步连跑 N 个 tick：价格真的会动、挂单真的会成交，
+            不用等真实时间。上限 300 个。
+          </div>
+          <div class="dbg-row">
+            <input type="number" id="dbgTickCount" min="1" max="300" step="10" value="50">
+            <button class="mini-btn" data-act="ticks">快进</button>
+          </div>
+          <div class="dbg-sep"></div>
+          <div class="dbg-label">引擎状态</div>
+          <div class="dbg-note" id="dbgEngineNote">—</div>
+        </div>
+      </section>
+
+      <section class="dbg-card">
+        <h3>结算</h3>
+        <div class="dbg-body">
+          <div class="dbg-note" id="dbgSettleInfo">—</div>
+          <div class="dbg-label">触发方式</div>
+          <div class="seg" id="dbgSettleMode">
+            <button data-act="settle-mode" data-value="auto">自动（按周期）</button>
+            <button data-act="settle-mode" data-value="manual">手动</button>
+          </div>
+          <div class="dbg-label">结算周期（虚拟小时）</div>
+          <div class="seg" id="dbgSettlePeriod">
+            <button data-act="settle-period" data-value="1">1h</button>
+            <button data-act="settle-period" data-value="4">4h</button>
+            <button data-act="settle-period" data-value="8">8h</button>
+            <button data-act="settle-period" data-value="24">24h</button>
+          </div>
+          <div class="dbg-row">
+            <button class="mini-btn" data-act="settle-once">立即结算</button>
+            <input type="number" id="dbgSettleTimes" min="1" max="30" step="1" value="5">
+            <button class="mini-btn" data-act="settle-multi">连过 N 个周期</button>
+          </div>
+          <div class="dbg-note">
+            结算会重置 24h 涨跌基准，并给每个账户写一条资产快照。
+            「立即结算」不动时间；「连过 N 个周期」会先拨表再结算。
+          </div>
+        </div>
+      </section>
+
+      <section class="dbg-card dbg-wide">
+        <h3>结算记录 <span class="dbg-tag" id="dbgSnapHint">暂无</span></h3>
+        <div class="dbg-table" id="dbgSnapshots"></div>
+      </section>
+
+      <section class="dbg-card dbg-wide">
+        <h3>调试记录
+          <button class="mini-btn" data-act="clear-log">清空</button>
+        </h3>
+        <div class="dbg-log" id="dbgLog"></div>
+      </section>
+    </div>
+  </section>
+
+  <!-- 用户与资金 -->
+  <section class="admin-block">
+    <div class="block-head">
+      <h2>用户与资金</h2>
+      <span class="hint">与交易端口径一致：总资产 = 可用 + 冻结 + 持仓市值 - 负债（每 2 秒刷新）</span>
+    </div>
+    <div class="admin-table" id="userTable"></div>
+  </section>
+
+</main>
+
+<div class="toast-wrap" id="toastWrap"></div>
+<script src="/admin.js"></script>
+</body>
+</html>

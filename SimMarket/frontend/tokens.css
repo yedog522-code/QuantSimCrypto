@@ -1,0 +1,279 @@
+/* ============================================================
+   设计令牌 · 暖纸 / 赤陶
+   ------------------------------------------------------------
+   本文件是 QuantCrypto 与 SimMarket 两套系统共用的一份样式基础层，
+   两边的 tokens.css 内容必须保持一致（改一边就同步另一边）。
+
+   规范要点
+   - 底色：暖米白 / 奶油纸，不用纯白大面积铺底
+   - 文字：接近黑的深墨色，次要文字用暖灰
+   - 强调色：只有赤陶橙一个，仅用于关键按钮 / 链接 / 选中态 / 少量点缀
+   - 分隔线：很淡的暖灰，细而轻
+   - 字体：标题衬线，正文无衬线，中文优先保证可读
+   - 间距：4 / 8 / 12 / 16 / 24 / 32 / 48 / 64
+   - 动效：150–300ms，缓出，只做淡入 / 轻微上移 / 颜色过渡
+   - 深色模式：暖调深褐黑 + 米白文字，强调色不变
+   ============================================================ */
+
+:root {
+  color-scheme: light;
+
+  /* -------- 底色与表面 -------- */
+  --bg: #FAF7F2;          /* 页面底：奶油纸 */
+  --bg-soft: #F5F0E8;     /* 侧栏 / 次级面 */
+  --surface: #FFFDF8;     /* 卡片 */
+  --surface-2: #F7F2EA;   /* 卡片内嵌块、表头 */
+  --surface-3: #F0E9DE;   /* 悬停 / 选中底 */
+  --field-bg: #FFFDF8;    /* 输入框 */
+
+  /* -------- 文字 -------- */
+  --text: #1F1E1D;        /* 深墨 */
+  --text-dim: #4F4A43;    /* 次要：正文级对比度 */
+  --text-faint: #7C7468;  /* 更弱：标签、说明（仍保证可读） */
+
+  /* -------- 边框与分隔线 -------- */
+  --border: #E6DED2;
+  --border-soft: #EFE8DD;
+  --border-strong: #D6CBB9;
+
+  /* -------- 唯一强调色：赤陶 -------- */
+  --accent: #C96442;
+  --accent-hover: #B4543A;
+  --accent-active: #A24A33;
+  --accent-soft: rgba(201, 100, 66, 0.10);
+  --accent-line: rgba(201, 100, 66, 0.38);
+  --accent-text: #A94E30;   /* 浅底上做文字用，保证对比度 */
+  --on-accent: #FFFBF5;     /* 实底按钮上的文字 */
+  --on-up: #FFFBF5;         /* 涨色实底上的文字 */
+  --on-down: #FFFBF5;       /* 跌色实底上的文字 */
+
+  /* -------- 语义色（涨跌遵循国内习惯：涨红跌绿） -------- */
+  --up: #B4452F;
+  --down: #2F6B4F;
+  --warn: #A8792B;
+  --danger: #A83A2C;
+  --up-soft: rgba(180, 69, 47, 0.10);
+  --down-soft: rgba(47, 107, 79, 0.10);
+  --warn-soft: rgba(168, 121, 43, 0.11);
+  --warn-line: rgba(168, 121, 43, 0.36);
+  --danger-soft: rgba(168, 58, 44, 0.09);
+  --danger-line: rgba(168, 58, 44, 0.32);
+
+  /* -------- 字号层级（不超过三级标题） -------- */
+  --fs-xs: 11px;      /* 表头、徽章、辅助说明 */
+  --fs-sm: 12px;      /* 次要正文、表格 */
+  --fs-base: 13.5px;  /* 正文 */
+  --fs-md: 15px;      /* 卡片标题 / 小标题 */
+  --fs-lg: 18px;      /* 区块标题 */
+  --fs-xl: 22px;      /* 关键数值 */
+  --fs-2xl: 28px;     /* 页面主标题 */
+
+  /* -------- 间距刻度 -------- */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 24px;
+  --s6: 32px;
+  --s7: 48px;
+  --s8: 64px;
+
+  /* -------- 圆角（8–12） -------- */
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --r-pill: 999px;
+
+  /* -------- 字体 -------- */
+  --font-serif: "Source Serif 4", "Source Serif Pro", Newsreader,
+                "Noto Serif SC", "Source Han Serif SC", "Songti SC",
+                "SimSun", Georgia, serif;
+  --font-sans: Inter, Geist, "Noto Sans SC", "PingFang SC",
+               "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas,
+               ui-monospace, "SF Mono", monospace;
+
+  /* -------- 动效 -------- */
+  --ease: cubic-bezier(0.22, 0.72, 0.28, 1);  /* 缓出 */
+  --dur-fast: 150ms;
+  --dur: 200ms;
+  --dur-slow: 300ms;
+
+  /* -------- 阴影：极轻 -------- */
+  --lh-base: 1.65;      /* 正文行高 1.6–1.75 */
+  --lh-tight: 1.45;     /* 表格 / 紧凑区域 */
+
+  --shadow-sm: 0 1px 2px rgba(58, 44, 30, 0.05);
+  --shadow-md: 0 2px 10px rgba(58, 44, 30, 0.07);
+  --focus-ring: 0 0 0 3px var(--accent-soft);
+
+  /* -------- 其它 -------- */
+  --mask: rgba(35, 29, 23, 0.28);
+  --scroll-thumb: #DCD2C4;
+  --scroll-thumb-hover: #C8BCA9;
+}
+
+/* ============================================================
+   深色模式：暖调深褐黑，强调色不变
+   两份变量块（媒体查询 + 手动 data-theme）需保持一致
+   ============================================================ */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    --bg: #17130F;
+    --bg-soft: #1D1814;
+    --surface: #221C17;
+    --surface-2: #2A231C;
+    --surface-3: #332A22;
+    --field-bg: #1B1611;
+
+    --text: #F2EADC;
+    --text-dim: #C6BAA9;
+    --text-faint: #9C9182;
+
+    --border: #362D25;
+    --border-soft: #2C241D;
+    --border-strong: #473C31;
+
+    --accent: #D97757;
+    --accent-hover: #E28A6C;
+    --accent-active: #C96848;
+    --accent-soft: rgba(217, 119, 87, 0.14);
+    --accent-line: rgba(217, 119, 87, 0.42);
+    --accent-text: #E58F70;
+    --on-accent: #1B1410;
+    --on-up: #1B1410;
+    --on-down: #1B1410;
+
+    --up: #DE6A50;
+    --down: #63A886;
+    --warn: #D2A45E;
+    --danger: #E0715A;
+    --up-soft: rgba(222, 106, 80, 0.14);
+    --down-soft: rgba(99, 168, 134, 0.14);
+    --warn-soft: rgba(210, 164, 94, 0.13);
+    --warn-line: rgba(210, 164, 94, 0.38);
+    --danger-soft: rgba(224, 113, 90, 0.12);
+    --danger-line: rgba(224, 113, 90, 0.34);
+
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 2px 12px rgba(0, 0, 0, 0.34);
+
+    --mask: rgba(10, 8, 6, 0.58);
+    --scroll-thumb: #3A3128;
+    --scroll-thumb-hover: #4A3E33;
+  }
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg: #17130F;
+  --bg-soft: #1D1814;
+  --surface: #221C17;
+  --surface-2: #2A231C;
+  --surface-3: #332A22;
+  --field-bg: #1B1611;
+
+  --text: #F2EADC;
+  --text-dim: #C6BAA9;
+  --text-faint: #9C9182;
+
+  --border: #362D25;
+  --border-soft: #2C241D;
+  --border-strong: #473C31;
+
+  --accent: #D97757;
+  --accent-hover: #E28A6C;
+  --accent-active: #C96848;
+  --accent-soft: rgba(217, 119, 87, 0.14);
+  --accent-line: rgba(217, 119, 87, 0.42);
+  --accent-text: #E58F70;
+  --on-accent: #1B1410;
+  --on-up: #1B1410;
+  --on-down: #1B1410;
+
+  --up: #DE6A50;
+  --down: #63A886;
+  --warn: #D2A45E;
+  --danger: #E0715A;
+  --up-soft: rgba(222, 106, 80, 0.14);
+  --down-soft: rgba(99, 168, 134, 0.14);
+  --warn-soft: rgba(210, 164, 94, 0.13);
+  --warn-line: rgba(210, 164, 94, 0.38);
+  --danger-soft: rgba(224, 113, 90, 0.12);
+  --danger-line: rgba(224, 113, 90, 0.34);
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 2px 12px rgba(0, 0, 0, 0.34);
+
+  --mask: rgba(10, 8, 6, 0.58);
+  --scroll-thumb: #3A3128;
+  --scroll-thumb-hover: #4A3E33;
+}
+
+/* ============================================================
+   基础排版（两套系统共用）
+   ============================================================ */
+html,
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  line-height: var(--lh-base);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+h1, h2, h3, h4 {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: 0;
+}
+
+a {
+  color: var(--accent-text);
+  text-decoration: none;
+  transition: color var(--dur-fast) var(--ease);
+}
+a:hover { color: var(--accent-hover); }
+
+code, kbd, pre, samp {
+  font-family: var(--font-mono);
+  font-size: 0.94em;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+/* 键盘可达性：统一柔和的强调色描边 */
+:focus-visible {
+  outline: 2px solid var(--accent-line);
+  outline-offset: 2px;
+}
+
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: var(--r-pill);
+}
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover); }
+
+/* 尊重系统「减少动态效果」 */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

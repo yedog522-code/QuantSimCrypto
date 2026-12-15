@@ -1,0 +1,81 @@
+{
+  "_说明": "这是配置样例。第一次运行 python run.py 时会自动生成 config.json，直接改那个文件即可。",
+
+  "host": "127.0.0.1",
+  "port": 8910,
+  "auto_open_browser": true,
+  "capital": 100000.0,
+
+  "leverage": {
+    "_说明": "杠杆（保证金）：1 = 不加杠杆，最高 100 倍；杠杆放大可用购买力与名义仓位上限，借款按日计息，权益/持仓市值低于维持保证金率时强平（维持 0.5% 对应最高 100 倍，若调高维持线有效上限会自动收紧）。接 SimMarket 时以交易所账户杠杆为准（启动前自动同步）",
+    "default": 1.0,
+    "max": 100.0,
+    "borrow_rate_daily": 0.0005,
+    "maintenance_ratio": 0.005
+  },
+
+  "data": {
+    "source": "mock",
+    "timeframe": "1h",
+    "mock_bar_seconds": 6,
+    "mock_history_bars": 3600,
+    "simmarket": {
+      "base_url": "http://127.0.0.1:8810",
+      "username": "",
+      "password": "",
+      "admin_username": "",
+      "admin_password": "",
+      "auto_register": true,
+      "timeout": 8.0,
+      "retries": 2
+    },
+    "csv": {
+      "dir": "data/csv"
+    }
+  },
+
+  "broker": {
+    "type": "paper",
+    "simmarket": {
+      "base_url": "http://127.0.0.1:8810",
+      "username": "",
+      "password": "",
+      "auto_register": true,
+      "timeout": 8.0,
+      "retries": 2
+    }
+  },
+
+  "risk": {
+    "max_positions": 4,
+    "max_position_pct": 0.30,
+    "max_order_pct": 0.25,
+    "stop_loss_pct": 0.06,
+    "take_profit_pct": 0.20,
+    "trailing_stop_pct": 0.12,
+    "trailing_trigger_pct": 0.10,
+    "max_daily_loss_pct": 0.08,
+    "min_cash_pct": 0.05,
+    "qty_step": 0.0001,
+    "min_notional": 10.0
+  },
+
+  "fees": {
+    "taker_rate": 0.0008,
+    "maker_rate": 0.0004,
+    "slippage_bps": 4,
+    "spread_bps": 2,
+    "depth_levels": 6,
+    "depth_notional": 30000
+  },
+
+  "engine": {
+    "tick_interval": 3.0,
+    "warmup_bars": 120,
+    "max_logs": 300,
+    "clock_sync": true,
+    "clock_ttl": 3.0,
+    "reconcile_orders": true,
+    "order_ttl_sec": 1800
+  }
+}

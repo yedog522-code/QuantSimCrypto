@@ -1,0 +1,81 @@
+{
+  "_说明": "接 SimMarket 币交所的配置。用法：python run.py --config config.simmarket.json。先启动隔壁 SimMarket（python run.py），再启动本系统。",
+
+  "host": "127.0.0.1",
+  "port": 8910,
+  "auto_open_browser": true,
+  "capital": 100000.0,
+
+  "leverage": {
+    "default": 1.0,
+    "max": 100.0,
+    "borrow_rate_daily": 0.0005,
+    "maintenance_ratio": 0.005
+  },
+
+  "data": {
+    "source": "simmarket",
+    "timeframe": "1h",
+    "mock_bar_seconds": 6,
+    "mock_history_bars": 3600,
+    "simmarket": {
+      "base_url": "http://127.0.0.1:8810",
+      "username": "demo",
+      "password": "demo123456",
+      "admin_username": "admin",
+      "_admin_password_说明": "首次启动 SimMarket 时打印在控制台，也存在 SimMarket/data/admin_password.txt，填进来才能用时间加速",
+      "admin_password": "",
+      "auto_register": true,
+      "timeout": 8.0,
+      "retries": 2
+    },
+    "csv": {
+      "dir": "data/csv"
+    }
+  },
+
+  "broker": {
+    "type": "simmarket",
+    "simmarket": {
+      "base_url": "http://127.0.0.1:8810",
+      "username": "demo",
+      "password": "demo123456",
+      "auto_register": true,
+      "timeout": 8.0,
+      "retries": 2
+    }
+  },
+
+  "risk": {
+    "max_positions": 4,
+    "max_position_pct": 0.30,
+    "max_order_pct": 0.25,
+    "stop_loss_pct": 0.06,
+    "take_profit_pct": 0.20,
+    "trailing_stop_pct": 0.12,
+    "trailing_trigger_pct": 0.10,
+    "max_daily_loss_pct": 0.08,
+    "min_cash_pct": 0.05,
+    "qty_step": 0.0001,
+    "min_notional": 10.0
+  },
+
+  "fees": {
+    "taker_rate": 0.0008,
+    "maker_rate": 0.0004,
+    "slippage_bps": 4,
+    "spread_bps": 2,
+    "depth_levels": 6,
+    "depth_notional": 30000
+  },
+
+  "engine": {
+    "tick_interval": 3.0,
+    "warmup_bars": 120,
+    "max_logs": 300,
+    "clock_sync": true,
+    "clock_ttl": 3.0,
+    "reconcile_orders": true,
+    "order_ttl_sec": 1800
+  }
+}
