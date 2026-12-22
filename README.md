@@ -80,6 +80,7 @@ cd SimMarket && python run.py
 
 ```
 QuantSimCrypto/
+├── LICENSE                   MITNC-1.0 许可证
 ├── 一键启动.bat              菜单式启动脚本
 ├── docs/LEVERAGE.md          加杠杆（保证金）实现方案与接入说明
 ├── docs/LONG_SHORT.md        做多做空（双向持仓）实现说明
@@ -99,3 +100,9 @@ QuantSimCrypto/
 
 两套系统都是**学习与验证工具**，不是投资建议。
 回测好看不代表实盘能赚，模拟盘的成交也不等于真实市场的成交。
+
+## 许可证
+
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
+本项目采用 **MITNC-1.0**（MIT + NO CLAUDE License）许可。完整条款见 [`LICENSE`](LICENSE)。
