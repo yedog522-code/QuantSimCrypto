@@ -1,3 +1,25 @@
+# QuantSimCrypto — English Overview
+
+**QuantSimCrypto** is a zero-dependency Python 3.9+ platform that pairs **QuantCore**, a lookahead-free quantitative backtester, with **SimMarket**, a time-accelerated simulated crypto exchange. Both services run on the Python standard library alone.
+
+**QuantCore** (port **8910**) covers strategy setup, historical backtests, paper matching, and a browser UI. Signals are generated at bar close and filled at the next bar’s open. Paper matching and SimMarket walk a synthetic multi-level order book, so large orders can partial-fill, pay distinct maker/taker fees, and incur slippage as they consume depth. Risk rules apply intraday stop-loss, take-profit, trailing stops, and a same-day loss circuit breaker. Reports include total and annualized return, maximum drawdown, Sharpe, Sortino, Calmar, win rate, payoff, profit factor, and excess return versus an equal-weight benchmark.
+
+**SimMarket** (port **8810**) is a local simulated exchange with accounts, klines, and an admin console at `/admin`. The console can pause, accelerate, step, and jump market time, fast-forward ticks, and settle accounts manually, on a cycle, or after a time jump.
+
+**Quick start**
+
+```
+cd QuantCore && python run.py
+cd SimMarket && python run.py
+python tools/launch.py
+```
+
+QuantCore listens on `http://127.0.0.1:8910`. SimMarket listens on `http://127.0.0.1:8810`.
+
+Full documentation follows below in Chinese.
+
+---
+
 # QuantSimCrypto · 虚拟货币量化策略模拟与交易验证平台
 
 两个可以独立运行、也可以连起来用的系统：
